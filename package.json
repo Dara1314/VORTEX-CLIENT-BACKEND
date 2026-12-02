@@ -6,7 +6,8 @@
   "author": "VORTEX CLIENT Team",
   "license": "MIT",
   "scripts": {
-    "start": "electron .",
+    "start": "node electron/server.js",
+    "start:desktop": "electron .",
     "start:server": "node electron/server.js",
     "dev": "electron .",
     "dev:app": "electron .",
