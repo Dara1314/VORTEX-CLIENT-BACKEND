@@ -4,19 +4,24 @@ import {
   Account,
   Profile,
   ModItem,
+  ModrinthMod,
   CapeItem,
+  CapeSettings,
   Wallet,
   ServerItem,
   ScreenshotItem,
   LauncherSettings,
   LaunchProgress,
   ToastNotification,
+  LauncherNavTab,
 } from '../types/launcher';
 
 interface LauncherState {
   // Navigation
-  activeTab: 'home' | 'versions' | 'mods' | 'cosmetics' | 'servers' | 'screenshots' | 'store' | 'settings' | 'title-screen';
-  setActiveTab: (tab: 'home' | 'versions' | 'mods' | 'cosmetics' | 'servers' | 'screenshots' | 'store' | 'settings' | 'title-screen') => void;
+  activeTab: LauncherNavTab;
+  setActiveTab: (tab: LauncherNavTab) => void;
+  language: 'en' | 'km';
+  setLanguage: (lang: 'en' | 'km') => void;
 
   // Accounts
   accounts: Account[];
@@ -29,7 +34,9 @@ interface LauncherState {
   // Profiles
   profiles: Profile[];
   selectedProfile: Profile | null;
+  profileModCounts: Record<string, number>;
   loadProfiles: () => Promise<void>;
+  loadProfileModCounts: () => Promise<void>;
   setSelectedProfile: (profile: Profile) => void;
   createProfile: (profile: Partial<Profile>) => Promise<void>;
   updateProfile: (profile: Profile) => Promise<void>;
@@ -48,27 +55,47 @@ interface LauncherState {
   killGame: () => Promise<void>;
   appendLog: (log: string) => void;
 
-  // Mods
+  // Mods & Modrinth
   mods: ModItem[];
-  loadMods: () => Promise<void>;
-  toggleMod: (filename: string) => Promise<void>;
-  importMod: () => Promise<void>;
-  deleteMod: (filename: string) => Promise<void>;
-  openModsFolder: () => Promise<void>;
+  modrinthMods: ModrinthMod[];
+  isSearchingModrinth: boolean;
+  installingModId: string | null;
+  loadMods: (profileId?: string) => Promise<void>;
+  toggleMod: (filename: string, profileId?: string) => Promise<void>;
+  importMod: (profileId?: string) => Promise<void>;
+  deleteMod: (filename: string, profileId?: string) => Promise<void>;
+  openModsFolder: (profileId?: string) => Promise<void>;
+  searchModrinth: (params?: { query?: string; loader?: string; version?: string; category?: string; index?: string }) => Promise<void>;
+  installModrinthMod: (mod: ModrinthMod, loader?: string, gameVersion?: string, profileId?: string) => Promise<boolean>;
+  checkConflicts: (profileId?: string) => Promise<any[]>;
+  resolveDependencies: (projectId: string, profileId?: string) => Promise<boolean>;
+  backupProfileMods: (profileId?: string) => Promise<string | null>;
+  exportModpack: (profileId?: string) => Promise<string | null>;
+  importModpack: () => Promise<boolean>;
 
   // Capes & Cosmetics
   capes: CapeItem[];
   equippedCape: CapeItem | null;
+  capeSettings: CapeSettings;
   loadCapes: () => Promise<void>;
   equipCape: (id: string) => Promise<void>;
+  unequipCape: () => Promise<void>;
   uploadCustomCape: () => Promise<void>;
+  deleteCustomCape: (id: string) => Promise<void>;
+  loadCapeSettings: () => Promise<void>;
+  updateCapeSettings: (settings: Partial<CapeSettings>) => Promise<void>;
 
-  // Store & V-Coins
+  // Store & V-Coins & Inventory
   wallet: Wallet | null;
   vCoins: number;
+  inventory: any[];
+  equippedPet: any | null;
   activeTopUpModal: any | null;
   setActiveTopUpModal: (pack: any | null) => void;
   loadWallet: () => Promise<void>;
+  loadInventory: () => Promise<void>;
+  equipStoreItem: (item: any) => Promise<void>;
+  unequipStoreItem: (item: any) => Promise<void>;
   confirmTopUp: (orderId: string, pack: any) => Promise<void>;
   buyStoreItem: (item: any) => Promise<boolean>;
 
@@ -109,8 +136,13 @@ interface LauncherState {
 }
 
 export const useLauncherStore = create<LauncherState>((set, get) => ({
-  activeTab: 'cosmetics', // default or as shown in screenshot
+  activeTab: 'home',
   setActiveTab: (tab) => set({ activeTab: tab }),
+  language: (localStorage.getItem('vortex_lang') as 'en' | 'km') || 'en',
+  setLanguage: (language) => {
+    localStorage.setItem('vortex_lang', language);
+    set({ language });
+  },
 
   // Accounts
   accounts: [],
@@ -149,11 +181,20 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
   // Profiles
   profiles: [],
   selectedProfile: null,
+  profileModCounts: {},
   loadProfiles: async () => {
     const api = getAPI();
     const profiles = await api.profiles.getAll();
     const selected = profiles.find((p: Profile) => p.isDefault) || profiles[0] || null;
     set({ profiles, selectedProfile: selected });
+    get().loadProfileModCounts();
+  },
+  loadProfileModCounts: async () => {
+    try {
+      const api = getAPI();
+      const counts = await api.versions?.getModCounts?.() || {};
+      set({ profileModCounts: counts });
+    } catch {}
   },
   setSelectedProfile: (profile) => set({ selectedProfile: profile }),
   createProfile: async (profile) => {
@@ -200,7 +241,7 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
     set(state => ({ gameLogs: [...state.gameLogs.slice(-400), log] }));
   },
   launchGame: async (serverOverride) => {
-    const { selectedProfile, selectedAccount, settings, equippedCape } = get();
+    const { selectedProfile, selectedAccount, settings, equippedCape, capeSettings } = get();
     if (!selectedProfile || !selectedAccount) {
       get().addToast('error', 'Cannot Launch', 'Please select a profile and player account first.');
       return;
@@ -212,15 +253,23 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
     const options = {
       version: selectedProfile.version,
       loader: selectedProfile.loader,
+      loaderVersion: selectedProfile.loaderVersion,
       ram: selectedProfile.ram || settings?.ram || 4,
-      javaPath: settings?.javaPath,
+      javaPath: selectedProfile.javaPath || settings?.javaPath,
+      jvmArguments: selectedProfile.jvmArguments || settings?.jvmArguments,
+      gameDir: selectedProfile.gameDir,
+      profileId: selectedProfile.id,
+      safeMode: selectedProfile.safeMode,
       account: {
         username: selectedAccount.username,
         uuid: selectedAccount.uuid,
-        type: selectedAccount.type,
+        token: (selectedAccount as any).accessToken || (selectedAccount as any).token,
+        type: (selectedAccount as any).accountType || selectedAccount.type || 'offline',
       },
       server: serverOverride,
+      equippedCapeId: equippedCape?.id,
       equippedCapeUrl: equippedCape?.textureUrl,
+      capeEnabled: capeSettings?.enableCape !== false,
     };
 
     get().addToast('info', 'Starting Game', `Launching Minecraft ${options.version} (${options.loader})...`);
@@ -238,78 +287,266 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
     get().addToast('info', 'Game Terminated', 'Minecraft process was stopped.');
   },
 
-  // Mods
+  // Mods & Modrinth
   mods: [],
-  loadMods: async () => {
+  modrinthMods: [],
+  isSearchingModrinth: false,
+  installingModId: null,
+  loadMods: async (profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
     const api = getAPI();
-    const mods = await api.mods.getInstalled();
+    const mods = await api.mods.getInstalled(profId);
     set({ mods });
+    await get().loadProfileModCounts();
   },
-  toggleMod: async (filename) => {
+  toggleMod: async (filename, profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
     const api = getAPI();
-    const res = await api.mods.toggle(filename);
+    const res = await api.mods.toggle({ filename, profileId: profId });
     if (res.success) {
-      await get().loadMods();
+      await get().loadMods(profId);
       get().addToast('info', 'Mod Updated', `${filename} is now ${res.isEnabled ? 'Enabled' : 'Disabled'}.`);
     }
   },
-  importMod: async () => {
+  importMod: async (profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
     const api = getAPI();
-    const res = await api.mods.importLocal();
+    const res = await api.mods.importLocal(profId);
     if (res.success && res.imported?.length) {
-      await get().loadMods();
-      get().addToast('success', 'Mods Imported', `Added ${res.imported.length} mod(s) to game folder.`);
+      await get().loadMods(profId);
+      get().addToast('success', 'Mods Imported', `Added ${res.imported.length} mod(s) to profile folder.`);
     }
   },
-  deleteMod: async (filename) => {
+  deleteMod: async (filename, profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
     const api = getAPI();
-    const res = await api.mods.delete(filename);
+    const res = await api.mods.delete({ filename, profileId: profId });
     if (res.success) {
-      await get().loadMods();
+      await get().loadMods(profId);
       get().addToast('info', 'Mod Deleted', `Deleted ${filename}`);
     }
   },
-  openModsFolder: async () => {
+  openModsFolder: async (profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
     const api = getAPI();
-    await api.mods.openFolder();
+    await api.mods.openFolder(profId);
+  },
+  searchModrinth: async (params = {}) => {
+    set({ isSearchingModrinth: true });
+    try {
+      const api = getAPI();
+      const res = await api.mods.searchModrinth?.(params);
+      if (res?.success) {
+        set({ modrinthMods: res.hits || [] });
+      }
+    } catch (e: any) {
+      console.error('Failed to search Modrinth:', e);
+    } finally {
+      set({ isSearchingModrinth: false });
+    }
+  },
+  installModrinthMod: async (mod, loader = 'fabric', gameVersion = '1.21.4', profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
+    set({ installingModId: mod.id });
+    try {
+      const api = getAPI();
+      const res = await api.mods.installModrinth?.({
+        projectId: mod.id,
+        profileId: profId,
+        title: mod.title,
+        slug: mod.slug,
+        iconUrl: mod.iconUrl,
+        author: mod.author,
+        category: mod.categories?.[0] || 'Optimization',
+        loader,
+        gameVersion,
+      });
+      if (res?.success) {
+        get().addToast('success', 'Mod Installed', `Downloaded ${res.filename} (${res.sizeMb} MB) directly into your profile mods folder.`);
+        await get().loadMods(profId);
+        // Automatically check and resolve dependencies if available
+        await get().resolveDependencies(mod.id, profId);
+        // Update local modrinth hit to installed
+        set((state) => ({
+          modrinthMods: state.modrinthMods.map((m) =>
+            m.id === mod.id ? { ...m, isInstalled: true, installedFilename: res.filename } : m
+          ),
+        }));
+        return true;
+      } else {
+        get().addToast('error', 'Installation Failed', res?.error || 'Could not download mod from Modrinth.');
+        return false;
+      }
+    } catch (e: any) {
+      get().addToast('error', 'Installation Error', e.message);
+      return false;
+    } finally {
+      set({ installingModId: null });
+    }
+  },
+  checkConflicts: async (profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
+    if (!profId) return [];
+    const api = getAPI();
+    const res = await api.mods.checkConflicts?.(profId);
+    return res?.conflicts || [];
+  },
+  resolveDependencies: async (projectId, profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
+    if (!profId) return false;
+    const api = getAPI();
+    const res = await api.mods.resolveDependencies?.({ profileId: profId, projectId });
+    if (res?.success && res.installed?.length) {
+      get().addToast('success', 'Dependencies Installed', `Installed ${res.installed.length} required dependency: ${res.installed.join(', ')}`);
+      await get().loadMods(profId);
+      return true;
+    }
+    return false;
+  },
+  backupProfileMods: async (profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
+    if (!profId) return null;
+    const api = getAPI();
+    const res = await api.mods.backupProfile?.(profId);
+    if (res?.success) {
+      get().addToast('success', 'Backup Created', 'Saved profile mods snapshot.');
+      return res.backupPath;
+    }
+    return null;
+  },
+  exportModpack: async (profileId) => {
+    const profId = profileId || get().selectedProfile?.id;
+    if (!profId) return null;
+    const api = getAPI();
+    const res = await api.modpacks?.export(profId);
+    if (res?.success) {
+      get().addToast('success', 'Modpack Exported', `Saved modpack archive to ${res.path}`);
+      return res.path;
+    }
+    return null;
+  },
+  importModpack: async () => {
+    const api = getAPI();
+    const res = await api.modpacks?.import();
+    if (res?.success && res.profile) {
+      await get().loadProfiles();
+      get().setSelectedProfile(res.profile);
+      get().addToast('success', 'Modpack Imported', `Created new profile: ${res.profile.name}`);
+      return true;
+    }
+    return false;
   },
 
   // Capes & Cosmetics
   capes: [],
   equippedCape: null,
+  capeSettings: {
+    enableCape: true,
+    showInThirdPerson: true,
+    showInFirstPerson: false,
+    capeAnimation: true,
+    autoRefresh: true,
+  },
   loadCapes: async () => {
     const api = getAPI();
     const capes = await api.capes.getMyCapes();
-    const equipped = capes.find((c: CapeItem) => c.isEquipped) || capes[0] || null;
+    const equipped = capes.find((c: CapeItem) => c.isEquipped) || null;
     set({ capes, equippedCape: equipped });
+    await get().loadCapeSettings();
   },
   equipCape: async (id) => {
     const api = getAPI();
     const res = await api.capes.equip(id);
-    if (res.success) {
+    if (res?.success) {
       await get().loadCapes();
-      const cape = get().capes.find(c => c.id === id);
+      const cape = get().capes.find(c => c.id === id) || get().equippedCape;
       get().addToast('success', 'Cape Equipped', `Equipped "${cape?.name || 'Cape'}" — Active in Multiplayer!`);
+    } else if (res?.error) {
+      get().addToast('error', 'Equip Failed', res.error);
+    }
+  },
+  unequipCape: async () => {
+    const api = getAPI();
+    const res = await api.capes.unequip?.();
+    if (res?.success) {
+      await get().loadCapes();
+      get().addToast('info', 'Cape Unequipped', 'Your cape has been unequipped.');
     }
   },
   uploadCustomCape: async () => {
     const api = getAPI();
     const res = await api.capes.uploadCustom();
-    if (res.success && res.cape) {
+    if (res?.success && res.cape) {
       await get().loadCapes();
       get().addToast('success', 'Custom Cape Uploaded', `Successfully equipped "${res.cape.name}"!`);
+    } else if (res?.error) {
+      get().addToast('error', 'Upload Failed', res.error);
     }
   },
+  deleteCustomCape: async (id) => {
+    const api = getAPI();
+    const res = await api.capes.deleteCustom?.(id);
+    if (res?.success) {
+      await get().loadCapes();
+      get().addToast('info', 'Custom Cape Removed', 'Custom cape removed from your collection.');
+    }
+  },
+  loadCapeSettings: async () => {
+    try {
+      const api = getAPI();
+      const s = await api.capes.getSettings?.();
+      if (s) set({ capeSettings: s });
+    } catch {}
+  },
+  updateCapeSettings: async (partial) => {
+    const next = { ...get().capeSettings, ...partial };
+    set({ capeSettings: next });
+    try {
+      const api = getAPI();
+      const res = await api.capes.updateSettings?.(next);
+      if (res?.settings) set({ capeSettings: res.settings });
+      get().addToast('success', 'Cape Preferences Saved', 'Cosmetic settings synced.');
+    } catch {}
+  },
 
-  // Store & V-Coins
+  // Store & V-Coins & Inventory
   wallet: null,
   vCoins: 9500,
+  inventory: [],
+  equippedPet: null,
   activeTopUpModal: null,
   setActiveTopUpModal: (pack) => set({ activeTopUpModal: pack }),
   loadWallet: async () => {
     const api = getAPI();
     const wallet = await api.store.getWallet();
-    set({ wallet, vCoins: wallet?.balance || 9500 });
+    set({ wallet, vCoins: wallet?.balance ?? 0 });
+    await get().loadInventory();
+  },
+  loadInventory: async () => {
+    try {
+      const api = getAPI();
+      const inv = (await api.store.getInventory?.()) || [];
+      const activePet = inv.find((i: any) => (i.category === 'pets' || i.itemType === 'pet') && i.isEquipped) || null;
+      set({ inventory: inv, equippedPet: activePet });
+    } catch {}
+  },
+  equipStoreItem: async (item) => {
+    const api = getAPI();
+    const res = await api.store.equipItem?.({ itemId: item.id });
+    if (res?.success) {
+      await get().loadInventory();
+      get().addToast('success', 'Equipped!', `"${item.name}" is now active on your profile!`);
+    } else if (res?.error) {
+      get().addToast('error', 'Equip Failed', res.error);
+    }
+  },
+  unequipStoreItem: async (item) => {
+    const api = getAPI();
+    const res = await api.store.unequipItem?.({ itemId: item.id });
+    if (res?.success) {
+      await get().loadInventory();
+      get().addToast('info', 'Unequipped', `"${item.name}" has been unequipped.`);
+    }
   },
   confirmTopUp: async (orderId, pack) => {
     const api = getAPI();
@@ -325,7 +562,8 @@ export const useLauncherStore = create<LauncherState>((set, get) => ({
     const res = await api.store.purchaseItem(item);
     if (res.success) {
       await get().loadWallet();
-      get().addToast('success', 'Item Unlocked', `Purchased "${item.name}"! It is now available in Cosmetics.`);
+      await get().loadCapes();
+      get().addToast('success', 'Item Unlocked', `Purchased "${item.name}"! Ready to equip in Store & Cosmetics.`);
       return true;
     } else {
       get().addToast('error', 'Purchase Failed', res.error || 'Insufficient V-Coins');

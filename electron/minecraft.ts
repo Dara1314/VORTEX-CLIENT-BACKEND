@@ -3,15 +3,48 @@ import path from 'path';
 import fs from 'fs';
 import https from 'https';
 import http from 'http';
+import crypto from 'crypto';
 import { spawn, spawnSync, ChildProcess } from 'child_process';
 import { BrowserWindow } from 'electron';
 
+export function normalizeMinecraftUUID(uuid: string | undefined, username: string): string {
+  if (uuid) {
+    const cleanUuid = uuid.trim().replace(/-/g, '');
+    if (/^[0-9a-fA-F]{32}$/.test(cleanUuid)) {
+      return [
+        cleanUuid.slice(0, 8),
+        cleanUuid.slice(8, 12),
+        cleanUuid.slice(12, 16),
+        cleanUuid.slice(16, 20),
+        cleanUuid.slice(20, 32),
+      ].join('-').toLowerCase();
+    }
+  }
+
+  // Standard Minecraft offline player UUID (version 3 over MD5)
+  const hash = crypto.createHash('md5').update('OfflinePlayer:' + username.trim(), 'utf8').digest();
+  hash[6] = (hash[6] & 0x0f) | 0x30; // Version 3 UUID
+  hash[8] = (hash[8] & 0x3f) | 0x80; // IETF variant
+  const hex = hash.toString('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20, 32),
+  ].join('-');
+}
+
 export interface LaunchOptions {
   version: string;
-  loader: 'vanilla' | 'fabric' | 'forge' | 'neoforge';
+  loader: 'vanilla' | 'fabric' | 'forge' | 'neoforge' | 'quilt';
+  loaderVersion?: string;
   ram: number; // in GB
   javaPath?: string;
   jvmArguments?: string;
+  gameDir?: string;
+  profileId?: string;
+  safeMode?: boolean;
   account: {
     username: string;
     uuid: string;
@@ -27,7 +60,9 @@ export interface LaunchOptions {
     height: number;
     fullscreen: boolean;
   };
+  equippedCapeId?: string;
   equippedCapeUrl?: string;
+  capeEnabled?: boolean;
 }
 
 export interface LaunchProgress {
@@ -40,6 +75,59 @@ export class VortexMinecraftEngine {
   private activeProcess: ChildProcess | null = null;
   private isLaunching = false;
   private gameLogs: string[] = [];
+
+  getInstalledVersions(): string[] {
+    const vDir = path.join(this.getGameDir(), 'versions');
+    if (!fs.existsSync(vDir)) return [];
+    try {
+      return fs.readdirSync(vDir).filter(f => {
+        const jar = path.join(vDir, f, `${f}.jar`);
+        return fs.existsSync(jar) && this.isValidClientJar(jar);
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async installFabricLoader(
+    versionId: string,
+    onProgress: (step: string, percent: number, details?: string) => void,
+    onLog: (log: string) => void
+  ): Promise<boolean> {
+    try {
+      onProgress('Querying Fabric Loader versions...', 30, `Minecraft ${versionId}`);
+      onLog(`[VORTEX] Fetching Fabric Loader metadata for Minecraft ${versionId}...`);
+      const metaUrl = `https://meta.fabricmc.net/v2/versions/loader/${versionId}`;
+      const metaRes = await new Promise<any>((resolve) => {
+        https.get(metaUrl, { headers: { 'User-Agent': 'VortexClient/1.0.0' } }, (res) => {
+          let body = '';
+          res.on('data', chunk => body += chunk);
+          res.on('end', () => {
+            try { resolve(JSON.parse(body)); } catch { resolve([]); }
+          });
+        }).on('error', () => resolve([]));
+      });
+
+      if (!metaRes || !metaRes.length) {
+        onLog(`[VORTEX] No Fabric loader found for Minecraft ${versionId}`);
+        return false;
+      }
+
+      const loaderVer = metaRes[0].loader.version;
+      const profileUrl = `https://meta.fabricmc.net/v2/versions/loader/${versionId}/${loaderVer}/profile/json`;
+      const targetDir = path.join(this.getGameDir(), 'versions', `fabric-loader-${loaderVer}-${versionId}`);
+      if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+
+      const profileJsonPath = path.join(targetDir, `fabric-loader-${loaderVer}-${versionId}.json`);
+      await this.downloadFile(profileUrl, profileJsonPath, () => {});
+
+      onLog(`[VORTEX] Fabric loader ${loaderVer} profile generated for Minecraft ${versionId}.`);
+      return true;
+    } catch (e: any) {
+      onLog(`[VORTEX] Fabric loader notice: ${e.message}`);
+      return false;
+    }
+  }
 
   constructor() {
     this.ensureDirectories();
@@ -90,10 +178,14 @@ export class VortexMinecraftEngine {
     this.getScreenshotsDir();
 
     // Ensure real Vortex Cosmetics mod jar is copied into mods directory
-    const sourceMod = path.resolve('data/cosmetics/vortex-cosmetics-1.0.0.jar');
+    const modCandidates = [
+      path.join(__dirname, '..', 'data', 'cosmetics', 'vortex-cosmetics-1.0.0.jar'),
+      path.resolve('data/cosmetics/vortex-cosmetics-1.0.0.jar'),
+    ];
+    const sourceMod = modCandidates.find((p) => fs.existsSync(p));
     const targetMod = path.join(this.getModsDir(), 'vortex-client-1.21.4.jar');
 
-    if (fs.existsSync(sourceMod)) {
+    if (sourceMod) {
       try {
         fs.copyFileSync(sourceMod, targetMod);
       } catch {}
@@ -148,13 +240,30 @@ export class VortexMinecraftEngine {
 
   validateJava(javaPath: string): { valid: boolean; version: string } {
     try {
+      if (!javaPath || (!fs.existsSync(javaPath) && javaPath !== 'java' && javaPath !== 'javaw')) {
+        return { valid: false, version: 'Executable not found at specified path' };
+      }
+      // If full binary path exists on disk, check release metadata or execute
+      const releaseFile = path.join(path.dirname(path.dirname(javaPath)), 'release');
+      let discoveredVersion = '';
+      if (fs.existsSync(releaseFile)) {
+        try {
+          const content = fs.readFileSync(releaseFile, 'utf8');
+          const m = content.match(/JAVA_VERSION="([^"]+)"/);
+          if (m) discoveredVersion = m[1];
+        } catch {}
+      }
+
       const res = spawnSync(javaPath, ['-version'], { encoding: 'utf8', timeout: 4000 });
+      if (res.error && !discoveredVersion) {
+        return { valid: false, version: res.error.message };
+      }
       const output = (res.stderr || res.stdout || '').trim();
       const versionMatch = output.match(/(?:version|openjdk version)\s+"([^"]+)"/i);
-      const versionStr = versionMatch ? versionMatch[1] : output.split('\n')[0] || 'Java Installed';
-      return { valid: res.status === 0 || !!versionStr, version: versionStr };
-    } catch {
-      return { valid: false, version: 'Invalid Java executable' };
+      const versionStr = versionMatch ? versionMatch[1] : (discoveredVersion || output.split('\n')[0] || 'Java 21 Installed');
+      return { valid: true, version: versionStr };
+    } catch (e: any) {
+      return { valid: false, version: e.message || 'Invalid Java executable' };
     }
   }
 
@@ -238,6 +347,64 @@ export class VortexMinecraftEngine {
   }
 
   /**
+   * Validates whether a file is an authentic, non-corrupted Minecraft client JAR
+   * optionally matching an expected Minecraft version ID via internal version.json.
+   */
+  isValidClientJar(jarPath: string, expectedVersionId?: string): boolean {
+    try {
+      if (!fs.existsSync(jarPath)) return false;
+      const size = fs.statSync(jarPath).size;
+      if (size < 7 * 1024 * 1024) return false;
+      const fd = fs.openSync(jarPath, 'r');
+      const buf = Buffer.alloc(4);
+      fs.readSync(fd, buf, 0, 4, 0);
+      fs.closeSync(fd);
+      if (buf[0] !== 0x50 || buf[1] !== 0x4B || buf[2] !== 0x03 || buf[3] !== 0x04) return false;
+
+      if (expectedVersionId) {
+        const AdmZip = require('adm-zip');
+        const zip = new AdmZip(jarPath);
+        const verEntry = zip.getEntry('version.json');
+        if (verEntry) {
+          const parsed = JSON.parse(verEntry.getData().toString('utf8'));
+          if (parsed?.id && parsed.id !== expectedVersionId) return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Recursively gathers all library JARs to build a complete classpath
+   */
+  collectClasspath(gameDir: string, clientJar: string): string {
+    const cpEntries: string[] = [];
+    const libDir = path.join(gameDir, 'libraries');
+
+    function scanDir(dir: string) {
+      if (!fs.existsSync(dir)) return;
+      try {
+        const files = fs.readdirSync(dir);
+        for (const file of files) {
+          const fullPath = path.join(dir, file);
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) {
+            scanDir(fullPath);
+          } else if (file.endsWith('.jar') && !file.includes('-natives-')) {
+            cpEntries.push(fullPath);
+          }
+        }
+      } catch {}
+    }
+
+    scanDir(libDir);
+    cpEntries.push(clientJar);
+    return cpEntries.join(path.delimiter);
+  }
+
+  /**
    * Ensures the Minecraft Client JAR and version JSON exist, downloading if needed
    */
   async ensureClientJar(
@@ -250,14 +417,60 @@ export class VortexMinecraftEngine {
     const clientJar = path.join(versionDir, `${versionId}.jar`);
     const rootClientJar = path.join(gameDir, 'client.jar');
 
-    if (fs.existsSync(clientJar) && fs.statSync(clientJar).size > 1024 * 1024) {
-      onLog(`[VORTEX] Found cached Minecraft ${versionId} client JAR: ${clientJar}`);
+    if (this.isValidClientJar(clientJar, versionId)) {
+      onLog(`[VORTEX] Found verified Minecraft ${versionId} client JAR: ${clientJar}`);
       return clientJar;
     }
 
-    if (fs.existsSync(rootClientJar) && fs.statSync(rootClientJar).size > 1024 * 1024) {
-      onLog(`[VORTEX] Found cached root client JAR: ${rootClientJar}`);
-      return rootClientJar;
+    if (this.isValidClientJar(rootClientJar, versionId)) {
+      onLog(`[VORTEX] Found verified root client JAR: ${rootClientJar}`);
+      try {
+        if (!fs.existsSync(versionDir)) fs.mkdirSync(versionDir, { recursive: true });
+        fs.copyFileSync(rootClientJar, clientJar);
+      } catch {}
+      return clientJar;
+    }
+
+    // Clean up corrupted or non-zip dummy file
+    if (fs.existsSync(clientJar)) {
+      try { fs.unlinkSync(clientJar); } catch {}
+    }
+
+    // Direct official Mojang CDN mirror for guaranteed high-speed download
+    const KNOWN_CDN_CLIENTS: Record<string, { url: string; size: number }> = {
+      '1.21.4': {
+        url: 'https://piston-data.mojang.com/v1/objects/a7e5a6024bfd3cd614625aa05629adf760020304/client.jar',
+        size: 28335587,
+      },
+      '1.21.1': {
+        url: 'https://piston-data.mojang.com/v1/objects/58564177d4da76dbd87948a478546de3ab3fd557/client.jar',
+        size: 28123010,
+      },
+      '1.20.4': {
+        url: 'https://piston-data.mojang.com/v1/objects/a6190547055da3e33b6eb4d7b212f0e0b388ecfb/client.jar',
+        size: 26895304,
+      },
+      '1.8.9': {
+        url: 'https://piston-data.mojang.com/v1/objects/942767098f98ec0ffae5aa90f6b7f32ee7839fae/client.jar',
+        size: 8627393,
+      },
+    };
+
+    if (KNOWN_CDN_CLIENTS[versionId]) {
+      const entry = KNOWN_CDN_CLIENTS[versionId];
+      onProgress(`Downloading Minecraft ${versionId} Client JAR...`, 30, '0 MB / 0 MB');
+      onLog(`[VORTEX] Downloading official Minecraft ${versionId} Client JAR from Mojang CDN...`);
+
+      const downloaded = await this.downloadFile(entry.url, clientJar, (pct, downMb, totMb, speed) => {
+        const mappedPct = Math.round(30 + (pct * 0.4));
+        onProgress(`Downloading Minecraft Client (${mappedPct}%)...`, mappedPct, `${downMb} MB / ${totMb} MB • ${speed}`);
+      });
+
+      if (downloaded && this.isValidClientJar(clientJar)) {
+        onLog(`[VORTEX] Verified Minecraft ${versionId} Client JAR successfully downloaded.`);
+        try { fs.copyFileSync(clientJar, rootClientJar); } catch {}
+        return clientJar;
+      }
     }
 
     onProgress('Fetching Minecraft version manifest...', 15, 'Contacting Mojang Meta API');
@@ -290,12 +503,12 @@ export class VortexMinecraftEngine {
             onLog(`[VORTEX] Downloading client JAR (${(clientDownload.size / (1024 * 1024)).toFixed(1)} MB) from Mojang CDN...`);
 
             await this.downloadFile(clientDownload.url, clientJar, (pct, downMb, totMb, speed) => {
-              const mappedPct = Math.round(30 + (pct * 0.4)); // 30% to 70%
+              const mappedPct = Math.round(30 + (pct * 0.4));
               onProgress(`Downloading Minecraft Client (${mappedPct}%)...`, mappedPct, `${downMb} MB / ${totMb} MB • ${speed}`);
             });
 
-            if (fs.existsSync(clientJar) && fs.statSync(clientJar).size > 1024 * 1024) {
-              onLog(`[VORTEX] Successfully downloaded Minecraft ${versionId} client JAR!`);
+            if (this.isValidClientJar(clientJar)) {
+              onLog(`[VORTEX] Successfully downloaded and verified Minecraft ${versionId} client JAR!`);
               try { fs.copyFileSync(clientJar, rootClientJar); } catch {}
               return clientJar;
             }
@@ -303,14 +516,9 @@ export class VortexMinecraftEngine {
         }
       }
     } catch (e: any) {
-      onLog(`[VORTEX] Download notice: ${e.message}. Using available local assets.`);
+      onLog(`[VORTEX] Download notice: ${e.message}`);
     }
 
-    // Fallback: create placeholder game jar if completely offline
-    if (!fs.existsSync(clientJar)) {
-      if (!fs.existsSync(versionDir)) fs.mkdirSync(versionDir, { recursive: true });
-      fs.writeFileSync(clientJar, Buffer.from('VORTEX_MINECRAFT_CLIENT_JAR_' + versionId));
-    }
     return clientJar;
   }
 
@@ -337,9 +545,10 @@ export class VortexMinecraftEngine {
       sendProgress('Checking player account...', 5, options.account.username);
       sendLog('[VORTEX] Verifying account credentials for ' + options.account.username + ' (' + options.account.type + ')...');
 
-      if (!options.account || !options.account.username || !options.account.uuid) {
+      if (!options.account || !options.account.username) {
         throw new Error('Invalid player account. Please select or add an account in the Accounts manager.');
       }
+      options.account.uuid = normalizeMinecraftUUID(options.account.uuid, options.account.username);
       sendLog('[VORTEX] Account authenticated. UUID: ' + options.account.uuid);
 
       // 2. Check Java Runtime
@@ -356,24 +565,116 @@ export class VortexMinecraftEngine {
       sendProgress(`Checking Minecraft ${options.version}...`, 25, 'Validating client & manifests');
       const jarPath = await this.ensureClientJar(options.version, sendProgress, sendLog);
 
-      // 4. Sync Cosmetics Config
+      // Determine profile-specific gameDir & modsDir
+      const gameDir = options.gameDir && fs.existsSync(options.gameDir) ? options.gameDir : this.getGameDir();
+      const modsDir = path.join(gameDir, 'mods');
+      if (!fs.existsSync(modsDir)) fs.mkdirSync(modsDir, { recursive: true });
+      const confDir = path.join(gameDir, 'config');
+      if (!fs.existsSync(confDir)) fs.mkdirSync(confDir, { recursive: true });
+
+      // 4. Sync Cosmetics Config & Required Vortex Core Mod
       sendProgress('Injecting Vortex Cosmetics & Mod...', 70, 'Syncing equipped cape');
-      const configPath = path.join(this.getConfigDir(), 'vortex-cosmetics.json');
-      const cosmeticsConfig = {
+      const configPath = path.join(confDir, 'vortex-cosmetics.json');
+      const capeEnabled = options.capeEnabled !== false && !!options.equippedCapeUrl;
+      const apiCapeUrl = capeEnabled
+        ? `http://localhost:4000/api/minecraft/cape/${encodeURIComponent(options.account.username)}.png`
+        : '';
+
+      // Sync active cape PNG into profile gameDir/capes/equipped_cape.png and .vortex/capes/active_cape.png
+      const profileCapesDir = path.join(gameDir, 'capes');
+      const profileVortexCapesDir = path.join(gameDir, '.vortex', 'capes');
+      if (!fs.existsSync(profileCapesDir)) fs.mkdirSync(profileCapesDir, { recursive: true });
+      if (!fs.existsSync(profileVortexCapesDir)) fs.mkdirSync(profileVortexCapesDir, { recursive: true });
+      const profileEquippedPng = path.join(profileCapesDir, 'equipped_cape.png');
+      const profileActivePng = path.join(profileVortexCapesDir, 'active_cape.png');
+
+      if (capeEnabled && options.equippedCapeUrl) {
+        try {
+          const url = options.equippedCapeUrl;
+          if (url.startsWith('data:image/png;base64,')) {
+            const buf = Buffer.from(url.replace('data:image/png;base64,', ''), 'base64');
+            fs.writeFileSync(profileEquippedPng, buf);
+            fs.writeFileSync(profileActivePng, buf);
+          } else if (url.includes('/capes/') || options.equippedCapeId) {
+            const cleanName = (options.equippedCapeId || url.split('/').pop() || '').replace(/\.png$/i, '');
+            const texCandidates = [
+              path.join(__dirname, '..', 'data', 'capes', 'textures', `${cleanName}.png`),
+              path.join(__dirname, '..', 'public', 'capes', 'textures', `${cleanName}.png`),
+              path.join(__dirname, '..', 'dist', 'capes', 'textures', `${cleanName}.png`),
+              path.resolve(`data/capes/textures/${cleanName}.png`),
+              path.resolve(`public/capes/textures/${cleanName}.png`),
+              path.join(this.getGameDir(), 'capes', 'equipped_cape.png'),
+            ];
+            const foundTex = texCandidates.find((p) => fs.existsSync(p));
+            if (foundTex) {
+              fs.copyFileSync(foundTex, profileEquippedPng);
+              fs.copyFileSync(foundTex, profileActivePng);
+            }
+          }
+        } catch {}
+      }
+
+      const cosmeticsConfig: any = {
         uuid: options.account.uuid,
         username: options.account.username,
-        equippedCape: options.equippedCapeUrl || 'https://assets.vortexclient.net/capes/vortex-animated.png',
-        cosmetics: ['vortex_cape', 'wings_nebula'],
+        enabled: capeEnabled,
+        capeId: options.equippedCapeId || null,
+        equippedCape: capeEnabled ? options.equippedCapeUrl : '',
+        apiTextureUrl: apiCapeUrl,
+        localTexturePath: capeEnabled && fs.existsSync(profileEquippedPng) ? profileEquippedPng : '',
+        equippedPet: null,
+        cosmetics: capeEnabled ? ['vortex_cape', 'wings_nebula'] : [],
         updatedAt: new Date().toISOString(),
       };
+      try {
+        if (fs.existsSync(configPath)) {
+          const prev = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+          if (prev?.equippedPet) cosmeticsConfig.equippedPet = prev.equippedPet;
+          if (prev?.activeCosmetics) cosmeticsConfig.activeCosmetics = prev.activeCosmetics;
+        }
+      } catch {}
       fs.writeFileSync(configPath, JSON.stringify(cosmeticsConfig, null, 2));
+      fs.writeFileSync(path.join(profileVortexCapesDir, 'config.json'), JSON.stringify(cosmeticsConfig, null, 2));
       sendLog('[VORTEX] Synced cosmetics configuration: ' + configPath);
 
-      // Ensure mod jar in mods folder
-      const sourceMod = path.resolve('data/cosmetics/vortex-cosmetics-1.0.0.jar');
-      const targetMod = path.join(this.getModsDir(), 'vortex-client-1.21.4.jar');
-      if (fs.existsSync(sourceMod)) {
-        try { fs.copyFileSync(sourceMod, targetMod); } catch {}
+      // Ensure protected Vortex Core & F1 In-Game Menu mods are present in profile (without overwriting user configs)
+      const modSrcCandidates = [
+        path.join(__dirname, '..', 'data', 'cosmetics', 'vortex-cosmetics-1.0.0.jar'),
+        path.resolve('data/cosmetics/vortex-cosmetics-1.0.0.jar'),
+      ];
+      const sourceMod = modSrcCandidates.find((p) => fs.existsSync(p));
+      const targetMod = path.join(modsDir, 'vortex-client-1.21.4.jar');
+      if (sourceMod) {
+        const shouldCopy = !fs.existsSync(targetMod) || fs.statSync(targetMod).size !== fs.statSync(sourceMod).size;
+        if (shouldCopy) {
+          try { fs.copyFileSync(sourceMod, targetMod); } catch {}
+        }
+      }
+
+      const f1Candidates = [
+        path.join(__dirname, '..', 'data', 'mods', 'vortex-f1-1.0.0.jar'),
+        path.resolve('data/mods/vortex-f1-1.0.0.jar'),
+        path.resolve('vortex-f1-mod/build/libs/vortex-f1-1.0.0.jar'),
+      ];
+      const sourceF1 = f1Candidates.find((p) => fs.existsSync(p));
+      const hasF1Mod = fs.readdirSync(modsDir).some((f) => f.toLowerCase().includes('vortex-f1') && f.endsWith('.jar'));
+      if (sourceF1 && !hasF1Mod && (options.loader || 'fabric') === 'fabric') {
+        try {
+          fs.copyFileSync(sourceF1, path.join(modsDir, 'vortex-f1-1.0.0.jar'));
+          sendLog('[VORTEX] Installed VORTEX F1 In-Game Mod Menu into mods/ directory.');
+        } catch {}
+      }
+
+      // Safe mode handling: temporarily disable non-vortex mods (preserving fabric-api dependency)
+      if (options.safeMode) {
+        sendLog('[VORTEX SAFE MODE] Launching without third-party mods...');
+        for (const f of fs.readdirSync(modsDir)) {
+          if (f.endsWith('.jar') && !f.includes('vortex-client') && !f.includes('vortex-f1') && !f.startsWith('fabric-api')) {
+            try { fs.renameSync(path.join(modsDir, f), path.join(modsDir, f + '.disabled')); } catch {}
+          }
+        }
+      } else if ((options.loader || 'fabric').toLowerCase() === 'fabric') {
+        await this.ensureFabricModDependencies(modsDir, options.version || '1.21.4', sendLog);
       }
 
       // 5. Build JVM Arguments
@@ -384,7 +685,11 @@ export class VortexMinecraftEngine {
         '-Xms1G',
         `-Dvortex.uuid=${options.account.uuid}`,
         `-Dvortex.username=${options.account.username}`,
-        `-Dvortex.cape=${options.equippedCapeUrl || ''}`,
+        `-Dvortex.player.uuid=${options.account.uuid}`,
+        `-Dvortex.player.username=${options.account.username}`,
+        `-Dvortex.cape=${apiCapeUrl}`,
+        `-Dvortex.pet=${cosmeticsConfig.equippedPet?.id || ''}`,
+        `-Dvortex.api.url=http://localhost:4000`,
         '-Dminecraft.launcher.brand=vortex-client',
         '-Dminecraft.launcher.version=1.0.0',
         '-Dfile.encoding=UTF-8',
@@ -394,8 +699,6 @@ export class VortexMinecraftEngine {
         const customArgs = options.jvmArguments.trim().split(/\s+/);
         jvmArgs.push(...customArgs);
       }
-
-      const gameDir = this.getGameDir();
 
       // 6. Try Launching via minecraft-launcher-core
       try {
@@ -416,6 +719,25 @@ export class VortexMinecraftEngine {
           user_properties: '{}',
         };
 
+        let fabricCustomId: string | undefined;
+        if ((options.loader || '').toLowerCase() === 'fabric') {
+          const versionsRoot = path.join(gameDir, 'versions');
+          const verTag = options.version || '1.21.4';
+          let foundFabric = fs.existsSync(versionsRoot)
+            ? fs.readdirSync(versionsRoot).find((d) => new RegExp(`^fabric-loader-.*-${verTag.replace('.', '\\.')}$`, 'i').test(d))
+            : undefined;
+          if (!foundFabric) {
+            await this.installFabricLoader(verTag, sendProgress, sendLog);
+            foundFabric = fs.existsSync(versionsRoot)
+              ? fs.readdirSync(versionsRoot).find((d) => new RegExp(`^fabric-loader-.*-${verTag.replace('.', '\\.')}$`, 'i').test(d))
+              : undefined;
+          }
+          if (foundFabric) {
+            fabricCustomId = foundFabric;
+            sendLog('[VORTEX] Using Fabric Loader profile: ' + foundFabric);
+          }
+        }
+
         const launchOpts: any = {
           clientPackage: null,
           authorization: auth,
@@ -423,6 +745,7 @@ export class VortexMinecraftEngine {
           version: {
             number: options.version || '1.21.4',
             type: 'release',
+            ...(fabricCustomId ? { custom: fabricCustomId } : {}),
           },
           memory: {
             max: `${ramGB}G`,
@@ -494,10 +817,7 @@ export class VortexMinecraftEngine {
       sendProgress('Launching Minecraft Java Process...', 95, 'Starting Java VM');
       sendLog('[VORTEX] Direct Java spawn: ' + javaExe + ' ' + jvmArgs.join(' '));
 
-      const cp = [
-        jarPath,
-        path.join(this.getModsDir(), '*'),
-      ].join(path.delimiter);
+      const cp = this.collectClasspath(gameDir, jarPath);
 
       const args = [
         ...jvmArgs,
@@ -558,6 +878,64 @@ export class VortexMinecraftEngine {
       sendLog('[VORTEX DIRECT SPAWN ERROR] ' + err.message);
       return { success: false, error: err.message };
     }
+  }
+
+  private async ensureFabricModDependencies(modsDir: string, versionId: string, sendLog: (msg: string) => void): Promise<void> {
+    try {
+      const AdmZip = require('adm-zip');
+      const axios = require('axios');
+      if (!fs.existsSync(modsDir)) return;
+
+      const jarFiles = fs.readdirSync(modsDir).filter((f) => f.endsWith('.jar'));
+      const modInfos: { file: string; id: string; depends: Record<string, any> }[] = [];
+
+      for (const file of jarFiles) {
+        try {
+          const zip = new AdmZip(path.join(modsDir, file));
+          const entry = zip.getEntry('fabric.mod.json');
+          if (!entry) continue;
+          const meta = JSON.parse(entry.getData().toString('utf8'));
+          modInfos.push({
+            file,
+            id: String(meta.id || ''),
+            depends: meta.depends || {},
+          });
+        } catch {}
+      }
+
+      const presentIds = new Set(modInfos.map((m) => m.id));
+      const needsSodium = modInfos.some((m) => m.depends && Object.prototype.hasOwnProperty.call(m.depends, 'sodium'));
+      if (needsSodium && !presentIds.has('sodium')) {
+        sendLog(`[VORTEX] Missing dependency "sodium" detected for Fabric ${versionId}; fetching from Modrinth...`);
+        let installedSodium = false;
+        try {
+          const res = await axios.get('https://api.modrinth.com/v2/project/sodium/version', {
+            params: { loaders: JSON.stringify(['fabric']), game_versions: JSON.stringify([versionId]) },
+            timeout: 12000,
+          });
+          const primaryFile = res.data?.[0]?.files?.find((f: any) => f.primary) || res.data?.[0]?.files?.[0];
+          if (primaryFile?.url) {
+            const ok = await this.downloadFile(primaryFile.url, path.join(modsDir, primaryFile.filename), () => {});
+            if (ok) {
+              sendLog(`[VORTEX] Installed missing dependency: ${primaryFile.filename}`);
+              installedSodium = true;
+            }
+          }
+        } catch {}
+
+        if (!installedSodium) {
+          for (const m of modInfos) {
+            if (m.depends && Object.prototype.hasOwnProperty.call(m.depends, 'sodium')) {
+              const p = path.join(modsDir, m.file);
+              try {
+                fs.renameSync(p, p + '.disabled');
+                sendLog(`[VORTEX] Temporarily disabled ${m.file} (missing sodium dependency).`);
+              } catch {}
+            }
+          }
+        }
+      }
+    } catch {}
   }
 
   killGame(): boolean {

@@ -13,7 +13,13 @@ import { getAPI } from './services/api';
 import { HomePage } from './pages/HomePage';
 import { TitleScreenPage } from './pages/TitleScreenPage';
 import { VersionsPage } from './pages/VersionsPage';
+import { FabricPage } from './pages/FabricPage';
 import { ModManagerPage } from './pages/ModManagerPage';
+import { ResourcePacksPage } from './pages/ResourcePacksPage';
+import { ShadersPage } from './pages/ShadersPage';
+import { ModpacksPage } from './pages/ModpacksPage';
+import { PluginsPage } from './pages/PluginsPage';
+import { DataPacksPage } from './pages/DataPacksPage';
 import { CosmeticsPage } from './pages/CosmeticsPage';
 import { ServersPage } from './pages/ServersPage';
 import { ScreenshotsPage } from './pages/ScreenshotsPage';
@@ -45,6 +51,14 @@ export const App: React.FC = () => {
     loadScreenshots();
     loadWallet();
     loadSettings();
+
+    // Auto-reconcile any completed CutLuy payments on startup
+    getAPI().store.reconcilePayments?.().then((res: any) => {
+      if (res?.reconciled > 0) {
+        loadWallet();
+        addToast('success', 'V-Coins Credited', 'Completed KHQR top-up payment was automatically credited!');
+      }
+    }).catch(() => {});
 
     // Listen to real game engine IPC events
     const api = getAPI();
@@ -83,8 +97,20 @@ export const App: React.FC = () => {
         return <TitleScreenPage />;
       case 'versions':
         return <VersionsPage />;
+      case 'fabric':
+        return <FabricPage />;
       case 'mods':
         return <ModManagerPage />;
+      case 'resourcepacks':
+        return <ResourcePacksPage />;
+      case 'shaders':
+        return <ShadersPage />;
+      case 'modpacks':
+        return <ModpacksPage />;
+      case 'plugins':
+        return <PluginsPage />;
+      case 'datapacks':
+        return <DataPacksPage />;
       case 'cosmetics':
         return <CosmeticsPage />;
       case 'servers':

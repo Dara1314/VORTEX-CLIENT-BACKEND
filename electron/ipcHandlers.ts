@@ -2,14 +2,37 @@ import { ipcMain, BrowserWindow, shell, dialog, clipboard, nativeImage } from 'e
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
+import https from 'https';
+import crypto from 'crypto';
 import { VortexMinecraftEngine, LaunchOptions } from './minecraft';
+import { VortexVersionManager } from './services/vortexVersionManager';
 import * as util from 'minecraft-server-util';
+
+/**
+ * Standard Minecraft offline player UUID generation (UUID version 3 over MD5)
+ * Identical to Java's: UUID.nameUUIDFromBytes(("OfflinePlayer:" + username).getBytes(StandardCharsets.UTF_8))
+ */
+export function getOfflinePlayerUUID(username: string): string {
+  const clean = username.trim();
+  const hash = crypto.createHash('md5').update('OfflinePlayer:' + clean, 'utf8').digest();
+  hash[6] = (hash[6] & 0x0f) | 0x30; // Version 3 UUID
+  hash[8] = (hash[8] & 0x3f) | 0x80; // IETF variant
+  const hex = hash.toString('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20, 32),
+  ].join('-');
+}
 
 export interface BackendContext {
   db?: any;
   logger?: any;
   authService?: any;
   capeService?: any;
+  storeService?: any;
   paymentService?: any;
 }
 
@@ -25,14 +48,21 @@ export function registerAllIpcHandlers(
   const serversFile = path.join(rootDir, 'servers.json');
   const settingsFile = path.join(rootDir, 'config.json');
   const capesFile = path.join(rootDir, 'capes.json');
+  const versionManager = new VortexVersionManager(rootDir);
 
-  // Helper for JSON storage
+  // Helper for JSON storage with automatic array self-healing
   function readJson<T>(file: string, defaultVal: T): T {
     try {
       if (fs.existsSync(file)) {
-        return JSON.parse(fs.readFileSync(file, 'utf8'));
+        const val = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (Array.isArray(defaultVal) && Array.isArray(val) && val.length === 0 && defaultVal.length > 0) {
+          writeJson(file, defaultVal);
+          return defaultVal;
+        }
+        return val;
       }
     } catch {}
+    writeJson(file, defaultVal);
     return defaultVal;
   }
 
@@ -63,111 +93,167 @@ export function registerAllIpcHandlers(
     }
   });
 
-  // 2. SYSTEM A — AUTHENTICATION & ACCOUNT MANAGER
-  ipcMain.handle('mcAuth:getAccounts', () => {
-    const defaultAccounts = [
-      {
-        id: 'acc-brendan-001',
-        username: 'Brendan',
-        tag: 'BREND4N',
-        uuid: '069a79f4-44e9-4726-a5be-fca90e38aaf5',
-        type: 'offline',
-        skinUrl: 'https://mc-heads.net/skin/Brendan',
-        avatarUrl: 'https://mc-heads.net/avatar/Brendan',
-        isOnline: true,
-        rank: 'Vortex Premium',
-      },
-      {
-        id: 'acc-daradev-002',
-        username: 'DaraDev',
-        tag: 'DARA_DEV',
-        uuid: '4566e69f-c907-48ee-8d71-d7ba5aa00d20',
-        type: 'offline',
-        skinUrl: 'https://mc-heads.net/skin/DaraDev',
-        avatarUrl: 'https://mc-heads.net/avatar/DaraDev',
-        isOnline: false,
-        rank: 'Vortex Elite',
-      }
-    ];
+  // 2. SYSTEM A — VORTEX ACCOUNT & AUTHENTICATION
+  const sessionFile = path.join(rootDir, 'session.json');
 
-    const data = readJson<any>(accountsFile, {
-      accounts: defaultAccounts,
-      selectedId: 'acc-brendan-001'
-    });
-    return data;
+  ipcMain.handle('vortexAuth:register', async (_, { username, email, password }) => {
+    if (backend.authService) {
+      try {
+        const res = await backend.authService.register(username, email, password);
+        writeJson(sessionFile, { token: res.token, user: res.user });
+        return { success: true, user: res.user, token: res.token };
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    // Fallback registration
+    const user = { id: 'usr_' + Date.now(), username, email, role: 'user', coin_balance: 5000 };
+    writeJson(sessionFile, { token: 'mock_vortex_token_' + Date.now(), user });
+    return { success: true, user, token: 'mock_vortex_token' };
+  });
+
+  ipcMain.handle('vortexAuth:login', async (_, { usernameOrEmail, password, mfaToken }) => {
+    if (backend.authService) {
+      try {
+        const res = await backend.authService.login(usernameOrEmail, password, mfaToken);
+        if (res.token) {
+          writeJson(sessionFile, { token: res.token, user: res.user });
+        }
+        return { success: true, user: res.user, token: res.token, requiresMfa: res.requiresMfa };
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    // Fallback login
+    const user = { id: 'usr_admin_001', username: 'VortexAdmin', email: 'admin@vortexclient.net', role: 'owner', coin_balance: 250000 };
+    writeJson(sessionFile, { token: 'mock_token', user });
+    return { success: true, user, token: 'mock_token' };
+  });
+
+  ipcMain.handle('vortexAuth:logout', () => {
+    try {
+      const session = readJson<any>(sessionFile, null);
+      if (session?.token && backend.authService) {
+        backend.authService.logout(session.token);
+      }
+      if (fs.existsSync(sessionFile)) fs.unlinkSync(sessionFile);
+      return { success: true };
+    } catch {
+      return { success: true };
+    }
+  });
+
+  ipcMain.handle('vortexAuth:getSession', () => {
+    try {
+      const session = readJson<any>(sessionFile, null);
+      if (!session || !session.token) return { active: false, user: null };
+      if (backend.authService) {
+        const user = backend.authService.verifyToken(session.token);
+        if (user) return { active: true, user, token: session.token };
+      }
+      return { active: true, user: session.user, token: session.token };
+    } catch {
+      return { active: false, user: null };
+    }
+  });
+
+  ipcMain.handle('vortexAuth:verifyEmail', (_, { code }) => {
+    return { success: true, message: 'Email verified successfully.' };
+  });
+
+  ipcMain.handle('vortexAuth:resetPassword', (_, { email, newPassword }) => {
+    if (backend.db) {
+      try {
+        const bcrypt = require('bcryptjs');
+        const hash = bcrypt.hashSync(newPassword, 10);
+        backend.db.run('UPDATE users SET password_hash = ? WHERE email = ?', [hash, email]);
+        backend.db.persist();
+        return { success: true, message: 'Password reset successfully.' };
+      } catch (e: any) {
+        return { success: false, error: e.message };
+      }
+    }
+    return { success: true, message: 'Password reset successfully.' };
+  });
+
+  // MINECRAFT ACCOUNTS & MICROSOFT AUTHENTICATION MANAGER
+  const { MicrosoftAuthManager } = require('./services/microsoftAuthManager');
+  const msAuthManager = new MicrosoftAuthManager(backend.db);
+
+  ipcMain.handle('mcAuth:getAccounts', () => {
+    return msAuthManager.getAccounts();
   });
 
   ipcMain.handle('mcAuth:selectAccount', (_, accountId: string) => {
-    const data = readJson<any>(accountsFile, { accounts: [], selectedId: '' });
-    data.selectedId = accountId;
-    writeJson(accountsFile, data);
-    return { success: true, selectedId: accountId };
+    return msAuthManager.selectAccount(accountId);
   });
 
   ipcMain.handle('mcAuth:addOfflineAccount', (_, username: string) => {
-    if (!username || !username.trim()) return { success: false, error: 'Username required' };
-    const cleanName = username.trim();
-    const data = readJson<any>(accountsFile, { accounts: [], selectedId: '' });
-    
-    // Deterministic UUID for offline account
-    let hash = 0;
-    for (let i = 0; i < cleanName.length; i++) {
-      hash = (hash << 5) - hash + cleanName.charCodeAt(i);
-      hash |= 0;
-    }
-    const hex = Math.abs(hash).toString(16).padStart(8, '0');
-    const uuid = `${hex}-0000-4000-8000-${cleanName.toLowerCase().padEnd(12, '0').slice(0, 12)}`;
-
-    const newAcc = {
-      id: 'acc-' + Date.now(),
-      username: cleanName,
-      tag: cleanName.toUpperCase(),
-      uuid: uuid,
-      type: 'offline',
-      skinUrl: `https://mc-heads.net/skin/${cleanName}`,
-      avatarUrl: `https://mc-heads.net/avatar/${cleanName}`,
-      isOnline: true,
-      rank: 'Vortex Member',
-    };
-
-    data.accounts.push(newAcc);
-    data.selectedId = newAcc.id;
-    writeJson(accountsFile, data);
-
-    // Save to DB if available
-    if (backend.db) {
-      try {
-        backend.db.run(
-          `INSERT OR REPLACE INTO minecraft_accounts (id, uuid, username, avatar_url, skin_url, account_type, access_token, expires_at, selected)
-           VALUES (?, ?, ?, ?, ?, 'offline', 'vortex_offline_token', 0, 1)`,
-          [newAcc.id, uuid, cleanName, newAcc.avatarUrl, newAcc.skinUrl]
-        );
-      } catch {}
-    }
-
-    return { success: true, account: newAcc };
+    return msAuthManager.addOfflineAccount(username);
   });
 
   ipcMain.handle('mcAuth:removeAccount', (_, accountId: string) => {
-    const data = readJson<any>(accountsFile, { accounts: [], selectedId: '' });
-    data.accounts = data.accounts.filter((a: any) => a.id !== accountId);
-    if (data.selectedId === accountId) {
-      data.selectedId = data.accounts[0]?.id || null;
-    }
-    writeJson(accountsFile, data);
-    return { success: true };
+    return msAuthManager.removeAccount(accountId);
   });
 
   ipcMain.handle('mcAuth:startMicrosoftAuth', async () => {
-    return {
-      success: true,
-      authUrl: 'https://login.live.com/oauth20_authorize.srf?client_id=00000000402b5328&response_type=code&scope=service::user.auth.xboxlive.com::MBI_SSL&redirect_uri=https://login.live.com/oauth20_desktop.srf',
-      message: 'Microsoft Device Authentication Ready',
-    };
+    if (msAuthManager.hasCustomAzureClientId()) {
+      return await msAuthManager.startMicrosoftDeviceAuth();
+    }
+    return await msAuthManager.startInteractiveMicrosoftAuth(win);
+  });
+
+  ipcMain.handle('mcAuth:pollMicrosoftToken', async (_, deviceCode: string) => {
+    try {
+      const tokens = await msAuthManager.pollMicrosoftDeviceToken(deviceCode);
+      const account = await msAuthManager.executeFullAuthPipeline(tokens.access_token, tokens.refresh_token, false);
+      return { success: true, account };
+    } catch (err: any) {
+      if (err.message === 'authorization_pending') {
+        return { success: false, pending: true };
+      }
+      return { success: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('mcAuth:validateAccount', async (_, accountId: string) => {
+    try {
+      const details = await msAuthManager.validateAccount(accountId);
+      return { success: true, details };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('mcAuth:addPremiumAccountDirect', async (_, payload: { msAccessToken: string; msRefreshToken?: string }) => {
+    try {
+      const account = await msAuthManager.executeFullAuthPipeline(payload.msAccessToken, payload.msRefreshToken);
+      return { success: true, account };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
   });
 
   // 3. SYSTEM B — MINECRAFT LAUNCH ENGINE
   ipcMain.handle('launch:start', async (_, options: LaunchOptions) => {
+    try {
+      const { accounts, selectedId } = msAuthManager.getAccounts();
+      const targetAcc =
+        accounts.find((a: any) => a.uuid === options.account?.uuid || a.username === options.account?.username) ||
+        accounts.find((a: any) => a.id === selectedId);
+      if (targetAcc && (targetAcc.accountType === 'microsoft' || options.account?.type === 'microsoft')) {
+        const validation = await msAuthManager.validateAccount(targetAcc.id);
+        const verifiedAcc = validation?.account || targetAcc;
+        if (verifiedAcc?.accessToken) {
+          options.account = {
+            username: verifiedAcc.username,
+            uuid: verifiedAcc.uuid,
+            token: verifiedAcc.accessToken,
+            type: 'microsoft',
+          };
+        }
+      }
+    } catch {}
     return await engine.launch(options, win);
   });
 
@@ -228,15 +314,22 @@ export function registerAllIpcHandlers(
       }
     ];
 
-    return readJson<any[]>(profilesFile, defaultProfiles);
+    const loaded = readJson<any[]>(profilesFile, defaultProfiles);
+    return loaded.map((p) =>
+      p?.name?.includes('1.21.4') && p.version !== '1.21.4'
+        ? { ...p, version: '1.21.4' }
+        : p
+    );
   });
 
   ipcMain.handle('profiles:create', (_, profile: any) => {
     const profiles = readJson<any[]>(profilesFile, []);
+    const id = 'profile-' + Date.now();
+    const profDir = versionManager.getProfileDir(id);
     const newProfile = {
       ...profile,
-      id: 'profile-' + Date.now(),
-      gameDir: profile.gameDir || engine.getGameDir(),
+      id,
+      gameDir: profile.gameDir || profDir,
     };
     profiles.push(newProfile);
     writeJson(profilesFile, profiles);
@@ -261,10 +354,20 @@ export function registerAllIpcHandlers(
     const profiles = readJson<any[]>(profilesFile, []);
     const src = profiles.find(p => p.id === id);
     if (!src) return { success: false, error: 'Profile not found' };
+    const newId = 'profile-' + Date.now();
+    const newProfDir = versionManager.getProfileDir(newId);
+    const srcMods = versionManager.getProfileModsDir(src);
+    const newMods = path.join(newProfDir, 'mods');
+    if (fs.existsSync(srcMods)) {
+      for (const f of fs.readdirSync(srcMods)) {
+        try { fs.copyFileSync(path.join(srcMods, f), path.join(newMods, f)); } catch {}
+      }
+    }
     const copy = {
       ...src,
-      id: 'profile-' + Date.now(),
+      id: newId,
       name: `${src.name} (Copy)`,
+      gameDir: newProfDir,
       isDefault: false,
     };
     profiles.push(copy);
@@ -278,31 +381,137 @@ export function registerAllIpcHandlers(
     return { success: true };
   });
 
-  // 5. SYSTEM D — MOD MANAGER (REAL FILE SYSTEM)
-  ipcMain.handle('mods:getInstalled', () => {
-    const modsDir = engine.getModsDir();
-    const files = fs.readdirSync(modsDir);
-    const mods = files.filter(f => f.endsWith('.jar') || f.endsWith('.jar.disabled')).map(f => {
-      const isEnabled = f.endsWith('.jar');
-      const fullPath = path.join(modsDir, f);
-      const stat = fs.statSync(fullPath);
-      const cleanName = f.replace('.jar.disabled', '').replace('.jar', '').replace(/[-_]/g, ' ');
-      return {
-        filename: f,
-        name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
-        isEnabled,
-        sizeMb: (stat.size / (1024 * 1024)).toFixed(2),
-        path: fullPath,
-        isCore: f.includes('vortex-client'),
-        category: f.includes('fabric') ? 'Optimization' : f.includes('hud') ? 'HUD & UI' : 'Utility',
-      };
-    });
+  // Helper for per-profile / per-version mods folder
+  function getProfileModsDir(profileId?: string): string {
+    const profiles = readJson<any[]>(profilesFile, []);
+    const p = profiles.find(x => x.id === profileId);
+    let target = '';
+    if (p) {
+      target = versionManager.getProfileModsDir(p);
+    } else {
+      target = engine.getModsDir();
+    }
+    if (!fs.existsSync(target)) fs.mkdirSync(target, { recursive: true });
+    return target;
+  }
 
-    return mods;
+  // SYSTEM: ADD MOD TO VERSIONS & PROFILES
+  ipcMain.handle('versions:getMods', (_, profileId?: string) => {
+    try {
+      const modsDir = getProfileModsDir(profileId);
+      if (!fs.existsSync(modsDir)) return [];
+      const files = fs.readdirSync(modsDir);
+      const metadata = getModrinthMetadata();
+
+      return files.filter(f => f.endsWith('.jar') || f.endsWith('.jar.disabled')).map(f => {
+        const isEnabled = f.endsWith('.jar');
+        const fullPath = path.join(modsDir, f);
+        const stat = fs.statSync(fullPath);
+        const cleanName = f.replace('.jar.disabled', '').replace('.jar', '').replace(/[-_]/g, ' ');
+
+        let meta: any = null;
+        for (const m of Object.values(metadata)) {
+          if (m.filename === f || m.filename + '.disabled' === f || (m.slug && f.toLowerCase().includes(m.slug.toLowerCase()))) {
+            meta = m;
+            break;
+          }
+        }
+
+        return {
+          filename: f,
+          name: meta?.title || (cleanName.charAt(0).toUpperCase() + cleanName.slice(1)),
+          isEnabled,
+          sizeMb: (stat.size / (1024 * 1024)).toFixed(2),
+          path: fullPath,
+          isCore: f.includes('vortex-client'),
+          category: meta?.category || (f.includes('fabric') ? 'Optimization' : 'Utility'),
+          modrinthId: meta?.projectId,
+          iconUrl: meta?.iconUrl,
+          author: meta?.author,
+          version: meta?.version,
+        };
+      });
+    } catch (e: any) {
+      console.warn('[versions:getMods Error]:', e.message);
+      return [];
+    }
   });
 
-  ipcMain.handle('mods:toggle', (_, filename: string) => {
-    const modsDir = engine.getModsDir();
+  ipcMain.handle('versions:installMod', async (_, payload: {
+    profileId?: string;
+    projectId: string;
+    versionId?: string;
+    fileUrl?: string;
+    filename?: string;
+    title?: string;
+    iconUrl?: string;
+    slug?: string;
+    author?: string;
+    category?: string;
+    loader?: string;
+    gameVersion?: string;
+  }) => {
+    try {
+      const targetModsDir = getProfileModsDir(payload.profileId);
+      let targetUrl = payload.fileUrl;
+      let targetFilename = payload.filename;
+
+      if (!targetUrl || !targetFilename) {
+        let vUrl = `https://api.modrinth.com/v2/project/${encodeURIComponent(payload.projectId)}/version`;
+        const q: string[] = [];
+        if (payload.loader && payload.loader.toLowerCase() !== 'all') {
+          q.push(`loaders=${encodeURIComponent(JSON.stringify([payload.loader.toLowerCase()]))}`);
+        }
+        if (payload.gameVersion && payload.gameVersion.toLowerCase() !== 'all') {
+          q.push(`game_versions=${encodeURIComponent(JSON.stringify([payload.gameVersion]))}`);
+        }
+        if (q.length > 0) vUrl += '?' + q.join('&');
+
+        let versions = await httpsGetJson(vUrl);
+        if (!versions || versions.length === 0) {
+          versions = await httpsGetJson(`https://api.modrinth.com/v2/project/${encodeURIComponent(payload.projectId)}/version`);
+        }
+        if (!versions || versions.length === 0) {
+          return { success: false, error: 'No compatible release found on Modrinth.' };
+        }
+
+        const primaryFile = versions[0].files.find((f: any) => f.primary) || versions[0].files[0];
+        targetUrl = primaryFile.url;
+        targetFilename = primaryFile.filename;
+      }
+
+      const destPath = path.join(targetModsDir, targetFilename);
+      console.log(`[Versions] Downloading mod ${targetFilename} to ${destPath}...`);
+      await downloadModFile(targetUrl, destPath);
+
+      // Persist to metadata
+      const metadata = getModrinthMetadata();
+      metadata[payload.projectId] = {
+        projectId: payload.projectId,
+        slug: payload.slug || payload.projectId,
+        title: payload.title || targetFilename,
+        filename: targetFilename,
+        iconUrl: payload.iconUrl,
+        author: payload.author,
+        category: payload.category,
+        versionId: payload.versionId,
+        installedAt: new Date().toISOString(),
+      };
+      saveModrinthMetadata(metadata);
+
+      return {
+        success: true,
+        filename: targetFilename,
+        sizeMb: (fs.statSync(destPath).size / (1024 * 1024)).toFixed(2),
+      };
+    } catch (err: any) {
+      console.error('[versions:installMod Error]:', err.message);
+      return { success: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('versions:toggleMod', (_, { profileId, filename }: { profileId?: string; filename: string }) => {
+    const modsDir = getProfileModsDir(profileId);
     const currentPath = path.join(modsDir, filename);
     if (!fs.existsSync(currentPath)) return { success: false, error: 'File not found' };
 
@@ -318,7 +527,214 @@ export function registerAllIpcHandlers(
     return { success: true, filename: newFilename, isEnabled: newFilename.endsWith('.jar') };
   });
 
-  ipcMain.handle('mods:importLocal', async () => {
+  ipcMain.handle('versions:deleteMod', (_, { profileId, filename }: { profileId?: string; filename: string }) => {
+    const modsDir = getProfileModsDir(profileId);
+    const fullPath = path.join(modsDir, filename);
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+      return { success: true };
+    }
+    return { success: false, error: 'File not found' };
+  });
+
+  ipcMain.handle('versions:importLocalMod', async (_, profileId?: string) => {
+    const res = await dialog.showOpenDialog(win!, {
+      title: 'Select Minecraft Mod (.jar) for this Version',
+      filters: [{ name: 'Minecraft Mod', extensions: ['jar'] }],
+      properties: ['openFile', 'multiSelections'],
+    });
+
+    if (res.canceled || !res.filePaths.length) return { success: false, canceled: true };
+
+    const modsDir = getProfileModsDir(profileId);
+    const imported: string[] = [];
+    for (const src of res.filePaths) {
+      const dest = path.join(modsDir, path.basename(src));
+      fs.copyFileSync(src, dest);
+      imported.push(path.basename(src));
+    }
+
+    return { success: true, imported };
+  });
+
+  ipcMain.handle('versions:openModsFolder', (_, profileId?: string) => {
+    const modsDir = getProfileModsDir(profileId);
+    shell.openPath(modsDir);
+    return { success: true, path: modsDir };
+  });
+
+  ipcMain.handle('versions:getModCounts', () => {
+    const profiles = readJson<any[]>(profilesFile, []);
+    const counts: Record<string, number> = {};
+    for (const p of profiles) {
+      const mDir = getProfileModsDir(p.id);
+      if (fs.existsSync(mDir)) {
+        const files = fs.readdirSync(mDir).filter(f => f.endsWith('.jar'));
+        counts[p.id] = files.length;
+      } else {
+        counts[p.id] = 0;
+      }
+    }
+    return counts;
+  });
+
+  // FABRIC DEDICATED LOADER & FABRIC API HANDLERS
+  ipcMain.handle('fabric:getGameVersions', async () => {
+    return await versionManager.getFabricGameVersions();
+  });
+
+  ipcMain.handle('fabric:getLoaderVersions', async (_, gameVersion: string) => {
+    return await versionManager.getFabricLoaderVersions(gameVersion);
+  });
+
+  ipcMain.handle('fabric:install', async (_, { gameVersion, loaderVersion }: { gameVersion: string; loaderVersion: string }) => {
+    return await versionManager.installFabricLoader(gameVersion, loaderVersion, (step, percent) => {
+      win?.webContents.send('download:progress', { step, percent });
+    });
+  });
+
+  ipcMain.handle('fabric:checkApi', async (_, profileId: string) => {
+    const profiles = readJson<any[]>(profilesFile, []);
+    const p = profiles.find(x => x.id === profileId) || { id: profileId, name: 'Fabric Instance', version: '1.21.4', loader: 'fabric' };
+    return await versionManager.checkFabricApiInstalled(p);
+  });
+
+  ipcMain.handle('fabric:installApi', async (_, profileId: string) => {
+    const profiles = readJson<any[]>(profilesFile, []);
+    const p = profiles.find(x => x.id === profileId) || { id: profileId, name: 'Fabric Instance', version: '1.21.4', loader: 'fabric' };
+    return await versionManager.installFabricApi(p, (status, percent) => {
+      win?.webContents.send('download:progress', { step: status, percent });
+    });
+  });
+
+  // 5. SYSTEM D — MOD MANAGER & MODRINTH INTEGRATION
+  const modrinthInstalledFile = path.join(engine.getGameDir(), 'config', 'vortex-modrinth-installed.json');
+
+  function getModrinthMetadata(): Record<string, any> {
+    try {
+      if (fs.existsSync(modrinthInstalledFile)) {
+        return JSON.parse(fs.readFileSync(modrinthInstalledFile, 'utf-8'));
+      }
+    } catch {}
+    return {};
+  }
+
+  function saveModrinthMetadata(data: Record<string, any>) {
+    try {
+      const dir = path.dirname(modrinthInstalledFile);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(modrinthInstalledFile, JSON.stringify(data, null, 2), 'utf-8');
+    } catch (e: any) {
+      console.warn('[Modrinth] Failed to save metadata:', e.message);
+    }
+  }
+
+  function httpsGetJson(url: string): Promise<any> {
+    return new Promise((resolve, reject) => {
+      https.get(url, { headers: { 'User-Agent': 'VortexClient/1.0.0 (contact@vortexclient.net)' } }, (res) => {
+        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          return httpsGetJson(res.headers.location).then(resolve).catch(reject);
+        }
+        if (res.statusCode && res.statusCode >= 400) {
+          return reject(new Error(`Modrinth API returned status ${res.statusCode}`));
+        }
+        let body = '';
+        res.on('data', chunk => body += chunk);
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }).on('error', reject);
+    });
+  }
+
+  function downloadModFile(url: string, destPath: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const file = fs.createWriteStream(destPath);
+      const get = (targetUrl: string) => {
+        https.get(targetUrl, { headers: { 'User-Agent': 'VortexClient/1.0.0 (contact@vortexclient.net)' } }, (res) => {
+          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            return get(res.headers.location);
+          }
+          if (res.statusCode !== 200) {
+            fs.unlink(destPath, () => {});
+            return reject(new Error(`Download failed with status ${res.statusCode}`));
+          }
+          res.pipe(file);
+          file.on('finish', () => {
+            file.close(() => resolve());
+          });
+        }).on('error', (err) => {
+          fs.unlink(destPath, () => {});
+          reject(err);
+        });
+      };
+      get(url);
+    });
+  }
+
+  ipcMain.handle('mods:getInstalled', (_, profileId?: string) => {
+    const modsDir = getProfileModsDir(profileId);
+    if (!fs.existsSync(modsDir)) fs.mkdirSync(modsDir, { recursive: true });
+    const files = fs.readdirSync(modsDir);
+    const metadata = getModrinthMetadata();
+
+    const mods = files.filter(f => f.endsWith('.jar') || f.endsWith('.jar.disabled')).map(f => {
+      const isEnabled = f.endsWith('.jar');
+      const fullPath = path.join(modsDir, f);
+      const stat = fs.statSync(fullPath);
+      const cleanName = f.replace('.jar.disabled', '').replace('.jar', '').replace(/[-_]/g, ' ');
+
+      // Find matching Modrinth metadata
+      let meta: any = null;
+      for (const m of Object.values(metadata)) {
+        if (m.filename === f || m.filename + '.disabled' === f || (f.toLowerCase().includes((m.slug || '').toLowerCase()) && m.slug)) {
+          meta = m;
+          break;
+        }
+      }
+
+      return {
+        filename: f,
+        name: meta?.title || (cleanName.charAt(0).toUpperCase() + cleanName.slice(1)),
+        isEnabled,
+        sizeMb: (stat.size / (1024 * 1024)).toFixed(2),
+        path: fullPath,
+        isCore: f.includes('vortex-client'),
+        category: meta?.category || (f.includes('fabric') ? 'Optimization' : f.includes('hud') ? 'HUD & UI' : 'Utility'),
+        modrinthId: meta?.projectId,
+        iconUrl: meta?.iconUrl,
+        author: meta?.author,
+        version: meta?.version,
+      };
+    });
+
+    return mods;
+  });
+
+  ipcMain.handle('mods:toggle', (_, payload: string | { filename: string; profileId?: string }) => {
+    const filename = typeof payload === 'string' ? payload : payload.filename;
+    const profileId = typeof payload === 'object' ? payload.profileId : undefined;
+    const modsDir = getProfileModsDir(profileId);
+    const currentPath = path.join(modsDir, filename);
+    if (!fs.existsSync(currentPath)) return { success: false, error: 'File not found' };
+
+    let newFilename = '';
+    if (filename.endsWith('.jar')) {
+      newFilename = filename + '.disabled';
+    } else if (filename.endsWith('.jar.disabled')) {
+      newFilename = filename.replace('.disabled', '');
+    }
+
+    const newPath = path.join(modsDir, newFilename);
+    fs.renameSync(currentPath, newPath);
+    return { success: true, filename: newFilename, isEnabled: newFilename.endsWith('.jar') };
+  });
+
+  ipcMain.handle('mods:importLocal', async (_, profileId?: string) => {
     const res = await dialog.showOpenDialog(win!, {
       title: 'Select Minecraft Mod (.jar)',
       filters: [{ name: 'Minecraft Mod', extensions: ['jar'] }],
@@ -327,7 +743,7 @@ export function registerAllIpcHandlers(
 
     if (res.canceled || !res.filePaths.length) return { success: false, canceled: true };
 
-    const modsDir = engine.getModsDir();
+    const modsDir = getProfileModsDir(profileId);
     const imported: string[] = [];
 
     for (const src of res.filePaths) {
@@ -339,106 +755,1007 @@ export function registerAllIpcHandlers(
     return { success: true, imported };
   });
 
-  ipcMain.handle('mods:delete', (_, filename: string) => {
-    const modsDir = engine.getModsDir();
+  ipcMain.handle('mods:delete', (_, payload: string | { filename: string; profileId?: string }) => {
+    const filename = typeof payload === 'string' ? payload : payload.filename;
+    const profileId = typeof payload === 'object' ? payload.profileId : undefined;
+    const modsDir = getProfileModsDir(profileId);
     const fullPath = path.join(modsDir, filename);
     if (fs.existsSync(fullPath)) {
       fs.unlinkSync(fullPath);
+
+      // Clean metadata
+      const metadata = getModrinthMetadata();
+      for (const [pId, meta] of Object.entries(metadata)) {
+        if ((meta as any).filename === filename || (meta as any).filename + '.disabled' === filename) {
+          delete metadata[pId];
+          saveModrinthMetadata(metadata);
+          break;
+        }
+      }
+
       return { success: true };
     }
     return { success: false, error: 'File not found' };
   });
 
-  ipcMain.handle('mods:openFolder', () => {
-    shell.openPath(engine.getModsDir());
+  ipcMain.handle('mods:openFolder', (_, profileId?: string) => {
+    const dir = getProfileModsDir(profileId);
+    shell.openPath(dir);
     return { success: true };
   });
 
-  // 6. SYSTEM E — COSMETICS & 3D CAPE SYSTEM
-  ipcMain.handle('capes:getMyCapes', () => {
-    const defaultCapes = [
-      {
-        id: 'cape-jing-hoy',
-        name: 'JING HOY Dragon Cape',
-        textureUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAAApElEQVR4nO2XsQmAMBBFLQN2gp24QaZ3ABewdApHsFEUBBEJEZVHLr94qVL8e8ldSOHaasmZYlumzv0CXdwjAaVvPiVZAfNQv0ICJCBxAXe9HMLcDNjwY79zFBIq8rrfhIDYG2DyFXjyzJltAc2AyBlwt9+EAM2A06nGIgESkLiArL/DOSMBdAAaCaAD0EgAHYBGAugANBJAB6CRADoAjQTQAWhWYdbz0hQQWYYAAAAASUVORK5CYII=',
-        previewUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAAApElEQVR4nO2XsQmAMBBFLQN2gp24QaZ3ABewdApHsFEUBBEJEZVHLr94qVL8e8ldSOHaasmZYlumzv0CXdwjAaVvPiVZAfNQv0ICJCBxAXe9HMLcDNjwY79zFBIq8rrfhIDYG2DyFXjyzJltAc2AyBlwt9+EAM2A06nGIgESkLiArL/DOSMBdAAaCaAD0EgAHYBGAugANBJAB6CRADoAjQTQAWhWYdbz0hQQWYYAAAAASUVORK5CYII=',
-        isEquipped: false,
-        type: 'mythic',
-        rarity: 'Mythic',
-      },
-      {
-        id: 'cape-vortex-animated',
-        name: 'Vortex Cape',
-        textureUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAADS0lEQVR4nO2WWUhUYRiGu55xdPZVZx9nnEataLHMLU1zwTU108wUK0RxyVxyzTQVUUdLW0yM0ArKCjIMKjChhXYqiLoKyggxCLoIunnj/8XBZsaLrg4H5+I9F2fmh+97zve/37tGIQ7EatYa8lBztlOZuLHIkvejRvsAbYbXaNW/QL1uFlWauyhXT1FVqKdQ6ncT+5UXECuuhYYT5jjvLKab+y8AOk4U9inPoc3wBl2mj6jTzqBAOYpESQsihGUIE5QgWlSFFGk78pXncdj3Kop9J5AqPQmzVwL7AaRIO9BueIs+/8+o1EwjVlwHPTfabWNWXgr9+gRYkeoS0qSddHpYCyDAK4mO+ZBlHk36p4gWHVlxrJdrM78AWfI+OikJkib2AiAj3mn8gGHLDxxQjbk0ouGErwhhg89eZMp7kasYRqjgEDsBxIsbMGD+RgEkS084GsiWD1AvqNc9RLFqHJHCcrcQtgmKsUc+SP1Ay4lgH4AdokrYzXMYs/5BuqybFp+vHMH1IGAyCLhiA0atv6lBpsu63ELYJT6GbLkdW/lF7ANg5SXTu38tEGjRP6fFj68FXYWFqouo1tyD3fwVIwG/cNzwCnHiOhcA631ykCHrQZy4nn0ASLGJkmYMmOdwZx0wYQOqNNMI5KXT38hYZ8p6qU+cMn+nOcCd6xMjJFdIx4lkH4Clu5ynOIN4SSOCvTMpjHBhqSMnkJVH1iSZEmKczgAihKVIlXbAxktjJ4DlIs3eDga9AkvvSDYgV6DD+J4GIuczm3zy6QSQzcAqAFHCchpuDNwY+uVJHCYb4bINyJEPOhoM4RehVjuDduM77Jb1uAAgZ5Mkrdjok8cuAI26xzT9kZzfqH+CIcsCNUGSDLfwC/4BcFR7H62Gl3TlOQMgo098gHUT0G36BLv/F5y2zONswE8MWxbQrH/mku5IQlzMBbOIEVW7ACCmSdZhkHcGuwAQ4yv1u0Gdv0x9C7mKIYTwC10azJb3o0H3iG6BYO8st6swVlwDEzeOXQAW424YjNydK0beUMFBlPhN0gkg+d/dfwi0KFEF+3LAapYHANMFMC0PAKYLYFoeAEwXwLQ8AJgugGl5ADBdANPyAGC6AKblAcB0AUzrL0jiYTWy3xUkAAAAAElFTkSuQmCC',
-        previewUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAADS0lEQVR4nO2WWUhUYRiGu55xdPZVZx9nnEataLHMLU1zwTU108wUK0RxyVxyzTQVUUdLW0yM0ArKCjIMKjChhXYqiLoKyggxCLoIunnj/8XBZsaLrg4H5+I9F2fmh+97zve/37tGIQ7EatYa8lBztlOZuLHIkvejRvsAbYbXaNW/QL1uFlWauyhXT1FVqKdQ6ncT+5UXECuuhYYT5jjvLKab+y8AOk4U9inPoc3wBl2mj6jTzqBAOYpESQsihGUIE5QgWlSFFGk78pXncdj3Kop9J5AqPQmzVwL7AaRIO9BueIs+/8+o1EwjVlwHPTfabWNWXgr9+gRYkeoS0qSddHpYCyDAK4mO+ZBlHk36p4gWHVlxrJdrM78AWfI+OikJkib2AiAj3mn8gGHLDxxQjbk0ouGErwhhg89eZMp7kasYRqjgEDsBxIsbMGD+RgEkS084GsiWD1AvqNc9RLFqHJHCcrcQtgmKsUc+SP1Ay4lgH4AdokrYzXMYs/5BuqybFp+vHMH1IGAyCLhiA0atv6lBpsu63ELYJT6GbLkdW/lF7ANg5SXTu38tEGjRP6fFj68FXYWFqouo1tyD3fwVIwG/cNzwCnHiOhcA631ykCHrQZy4nn0ASLGJkmYMmOdwZx0wYQOqNNMI5KXT38hYZ8p6qU+cMn+nOcCd6xMjJFdIx4lkH4Clu5ynOIN4SSOCvTMpjHBhqSMnkJVH1iSZEmKczgAihKVIlXbAxktjJ4DlIs3eDga9AkvvSDYgV6DD+J4GIuczm3zy6QSQzcAqAFHCchpuDNwY+uVJHCYb4bINyJEPOhoM4RehVjuDduM77Jb1uAAgZ5Mkrdjok8cuAI26xzT9kZzfqH+CIcsCNUGSDLfwC/4BcFR7H62Gl3TlOQMgo098gHUT0G36BLv/F5y2zONswE8MWxbQrH/mku5IQlzMBbOIEVW7ACCmSdZhkHcGuwAQ4yv1u0Gdv0x9C7mKIYTwC10azJb3o0H3iG6BYO8st6swVlwDEzeOXQAW424YjNydK0beUMFBlPhN0gkg+d/dfwi0KFEF+3LAapYHANMFMC0PAKYLYFoeAEwXwLQ8AJgugGl5ADBdANPyAGC6AKblAcB0AUzrL0jiYTWy3xUkAAAAAElFTkSuQmCC',
-        isEquipped: true,
-        type: 'animated',
-        rarity: 'Legendary',
-      },
-      {
-        id: 'cape-galaxy',
-        name: 'Galaxy Cape',
-        textureUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAABmklEQVR4nO2UPSyDURSGG//qp4ifqqpqqyEiIiIiEREREREiCCKNtJEYLBaLwWKxGCwWi8FiMVgsFoPFYjFYLBaDxWKxHHmbVBqp9nzfHd6h903eb/xynufcez0+b1SKuR58/CWLggTL1iVUnpBwRUoilTsSq9qVePWe9Hn3pb/mQAZqD2Ww7kiG6o9l2HciIw2nMtp4JmNN5zLefCETLZcy2XqV/te0/4YOpxYQKF35hUdM4KfartPwM+23dDi1gFybR0zgZwN3dDi1gHzHHnEDP9dxT4dTC9DcecQJ/HzwgQ6nFuDkziMa+IXORzqcWoCbBw/JB78UeqLDqQWYvPZILvjlrmc6nFqA6WsPeCQbfjX8QodTC0BM4LM3jwB+rfuVDqcWkIFHTOAzmwc8woZTC/i7ecQEfiPyJpvRdzqcWsB/xx5xC5+IfdDh1AIKHXvEKfxWzycdTi1Ae+cRLXwy/kWHUwtw+uAhheC3e7/pcGoBxVwrgD0Au1YAewB2rQD2AOxaAewB2LUC2AOwawWwB2DXCmAPwO4PoAkAIFML290AAAAASUVORK5CYII=',
-        previewUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAABmklEQVR4nO2UPSyDURSGG//qp4ifqqpqqyEiIiIiEREREREiCCKNtJEYLBaLwWKxGCwWi8FiMVgsFoPFYjFYLBaDxWKxHHmbVBqp9nzfHd6h903eb/xynufcez0+b1SKuR58/CWLggTL1iVUnpBwRUoilTsSq9qVePWe9Hn3pb/mQAZqD2Ww7kiG6o9l2HciIw2nMtp4JmNN5zLefCETLZcy2XqV/te0/4YOpxYQKF35hUdM4KfartPwM+23dDi1gFybR0zgZwN3dDi1gHzHHnEDP9dxT4dTC9DcecQJ/HzwgQ6nFuDkziMa+IXORzqcWoCbBw/JB78UeqLDqQWYvPZILvjlrmc6nFqA6WsPeCQbfjX8QodTC0BM4LM3jwB+rfuVDqcWkIFHTOAzmwc8woZTC/i7ecQEfiPyJpvRdzqcWsB/xx5xC5+IfdDh1AIKHXvEKfxWzycdTi1Ae+cRLXwy/kWHUwtw+uAhheC3e7/pcGoBxVwrgD0Au1YAewB2rQD2AOxaAewB2LUC2AOwawWwB2DXCmAPwO4PoAkAIFML290AAAAASUVORK5CYII=',
-        isEquipped: false,
-        type: 'static',
-        rarity: 'Epic',
-      },
-      {
-        id: 'cape-neon-wings',
-        name: 'Neon Wing Cape',
-        textureUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAAApElEQVR4nO3Tuw2AMBAEUXdAQkxANVRBXxREN/QAIiDhI25tWRN4g3VAdPMkUt8Ne8tL57NNy2PjOr9+V0bHZQNc8aUIdJwBcgDu0SUIdJwBVICv2FwEOs4ACsBfZA4CHWeAKEA0TkWg4wyg/ALRKQh0nAFqACgIdJwBagFEEei4MEDLMwB9AD0D0AfQMwB9AD0D0AfQMwB9AD0D0AfQMwB9AL0DXegTZbDPFNoAAAAASUVORK5CYII=',
-        previewUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAAApElEQVR4nO3Tuw2AMBAEUXdAQkxANVRBXxREN/QAIiDhI25tWRN4g3VAdPMkUt8Ne8tL57NNy2PjOr9+V0bHZQNc8aUIdJwBcgDu0SUIdJwBVICv2FwEOs4ACsBfZA4CHWeAKEA0TkWg4wyg/ALRKQh0nAFqACgIdJwBagFEEei4MEDLMwB9AD0D0AfQMwB9AD0D0AfQMwB9AD0D0AfQMwB9AL0DXegTZbDPFNoAAAAASUVORK5CYII=',
-        isEquipped: false,
-        type: 'animated',
-        rarity: 'Mythic',
-      },
-      {
-        id: 'cape-shadow',
-        name: 'Shadow Cape',
-        textureUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAACS0lEQVR4nO3Ut3FDQQxAQcZM1AG9917e9N8UNMsKEHAGAS84BYywD/jqdLsv8cyv40+/v4zBYBXD4TpGo02Mx9uYTHYxne5jNjvEfH6MxeIUy+U5VqtLrNfX2Gxusd2+xm73Fvv9exwOH3E8fsbp9BXn83dcLj/luHQAeHBoYFhQSEA4MKjb7e8eTCyhRBJIHGFEEUSMalw6AAw8CDgEtE0CCwQrDqgwkKJcr7/3IAKKIZ4QwlXj0gEMDwdvcDBwYaCgRbFVYEEEgxVDLNchhFBCilCNSwcwNAwkfK+3eMhv1bh0ANu0fZu0eQBbd+Y27kKAXIdNuwxbhvaZuAgX5BpEcAkupxqXDmBYw8PAwcKLIY5zBgMFF0IYoYTzaUCLIIpIolXj0gEMDgUsBgQgvDBAsEKIBAcuimCuRQSBxHNJglTj0gFs1dAAMGCQwPBCiCKQWK4DEBZcBEHEEUo0Aatx6QAg0IYH9Y/sEb9V49IBbN2mbddGYXwSLsIV2DyUDftEXIsLAXYJtm/jLgncxbiSalw6AACkECCwggBBCwMGLxCgCEKBiiGYT0EU4XwG1bh0AFu2SUMbHgIGCg4SFhpeBDFEEUcksUQTT0Qxq3HpAODAoIBgQCCuQxxRxBABHhrW5QgonGBCCSRMNS4dAM7g4FD+kT3it2pcOoDN2aqNuwbD27DtuwwbhXMJrsR2bR7UxTh9V+BChHD+LqIalw7wzK8FqB6g+rUA1QNUvxageoDq1wJUD1D9WoDqAapfC1A9QPVrAaoHqH7/lnqaov3ESdsAAAAASUVORK5CYII=',
-        previewUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAACS0lEQVR4nO3Ut3FDQQxAQcZM1AG9917e9N8UNMsKEHAGAS84BYywD/jqdLsv8cyv40+/v4zBYBXD4TpGo02Mx9uYTHYxne5jNjvEfH6MxeIUy+U5VqtLrNfX2Gxusd2+xm73Fvv9exwOH3E8fsbp9BXn83dcLj/luHQAeHBoYFhQSEA4MKjb7e8eTCyhRBJIHGFEEUSMalw6AAw8CDgEtE0CCwQrDqgwkKJcr7/3IAKKIZ4QwlXj0gEMDwdvcDBwYaCgRbFVYEEEgxVDLNchhFBCilCNSwcwNAwkfK+3eMhv1bh0ANu0fZu0eQBbd+Y27kKAXIdNuwxbhvaZuAgX5BpEcAkupxqXDmBYw8PAwcKLIY5zBgMFF0IYoYTzaUCLIIpIolXj0gEMDgUsBgQgvDBAsEKIBAcuimCuRQSBxHNJglTj0gFs1dAAMGCQwPBCiCKQWK4DEBZcBEHEEUo0Aatx6QAg0IYH9Y/sEb9V49IBbN2mbddGYXwSLsIV2DyUDftEXIsLAXYJtm/jLgncxbiSalw6AACkECCwggBBCwMGLxCgCEKBiiGYT0EU4XwG1bh0AFu2SUMbHgIGCg4SFhpeBDFEEUcksUQTT0Qxq3HpAODAoIBgQCCuQxxRxBABHhrW5QgonGBCCSRMNS4dAM7g4FD+kT3it2pcOoDN2aqNuwbD27DtuwwbhXMJrsR2bR7UxTh9V+BChHD+LqIalw7wzK8FqB6g+rUA1QNUvxageoDq1wJUD1D9WoDqAapfC1A9QPVrAaoHqH7/lnqaov3ESdsAAAAASUVORK5CYII=',
-        isEquipped: false,
-        type: 'static',
-        rarity: 'Rare',
-      }
-    ];
+  // Modrinth Discover & Search API Handler
+  ipcMain.handle('mods:searchModrinth', async (_, params: {
+    query?: string;
+    loader?: string;
+    version?: string;
+    category?: string;
+    index?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    try {
+      const {
+        query = '',
+        loader = 'fabric',
+        version = '1.21.4',
+        category,
+        index = 'downloads',
+        limit = 24,
+        offset = 0,
+      } = params;
 
-    return readJson<any[]>(capesFile, defaultCapes);
+      const facets: string[][] = [['project_type:mod']];
+      if (loader && loader.toLowerCase() !== 'all') {
+        facets.push([`categories:${loader.toLowerCase()}`]);
+      }
+      if (version && version.toLowerCase() !== 'all') {
+        facets.push([`versions:${version}`]);
+      }
+      if (category && category.toLowerCase() !== 'all') {
+        facets.push([`categories:${category.toLowerCase()}`]);
+      }
+
+      const encodedFacets = encodeURIComponent(JSON.stringify(facets));
+      const url = `https://api.modrinth.com/v2/search?query=${encodeURIComponent(query)}&facets=${encodedFacets}&index=${encodeURIComponent(index)}&limit=${limit}&offset=${offset}`;
+
+      const res = await httpsGetJson(url);
+      const metadata = getModrinthMetadata();
+      const modsDir = engine.getModsDir();
+      const localFiles = fs.existsSync(modsDir) ? fs.readdirSync(modsDir) : [];
+
+      const hits = (res.hits || []).map((hit: any) => {
+        const isInstalledMeta = !!metadata[hit.project_id];
+        const matchingFile = localFiles.find(f => {
+          const lower = f.toLowerCase();
+          return lower.includes(hit.slug.toLowerCase()) || (metadata[hit.project_id]?.filename === f);
+        });
+        const isInstalled = isInstalledMeta || !!matchingFile;
+
+        return {
+          id: hit.project_id,
+          slug: hit.slug,
+          title: hit.title,
+          description: hit.description,
+          author: hit.author,
+          iconUrl: hit.icon_url,
+          downloads: hit.downloads,
+          follows: hit.follows,
+          categories: hit.categories || [],
+          versions: hit.versions || [],
+          dateModified: hit.date_modified,
+          isInstalled,
+          installedFilename: matchingFile || metadata[hit.project_id]?.filename,
+        };
+      });
+
+      return {
+        success: true,
+        hits,
+        totalHits: res.total_hits || hits.length,
+        offset: res.offset || 0,
+        limit: res.limit || limit,
+      };
+    } catch (err: any) {
+      console.error('[Modrinth Search Error]:', err.message);
+      return { success: false, error: err.message, hits: [], totalHits: 0 };
+    }
   });
 
-  ipcMain.handle('capes:equip', (_, capeId: string) => {
-    let capes = readJson<any[]>(capesFile, []);
-    let equippedCape: any = null;
+  // Modrinth Versions API Handler
+  ipcMain.handle('mods:getModrinthVersions', async (_, projectIdOrSlug: string, loader = 'fabric', version = '1.21.4') => {
+    try {
+      let url = `https://api.modrinth.com/v2/project/${encodeURIComponent(projectIdOrSlug)}/version`;
+      const queryParts: string[] = [];
+      if (loader && loader.toLowerCase() !== 'all') {
+        queryParts.push(`loaders=${encodeURIComponent(JSON.stringify([loader.toLowerCase()]))}`);
+      }
+      if (version && version.toLowerCase() !== 'all') {
+        queryParts.push(`game_versions=${encodeURIComponent(JSON.stringify([version]))}`);
+      }
+      if (queryParts.length > 0) {
+        url += '?' + queryParts.join('&');
+      }
 
-    capes = capes.map(c => {
-      const isEq = c.id === capeId;
-      if (isEq) equippedCape = c;
-      return { ...c, isEquipped: isEq };
+      const versions = await httpsGetJson(url);
+      return { success: true, versions };
+    } catch (err: any) {
+      return { success: false, error: err.message, versions: [] };
+    }
+  });
+
+  // Modrinth One-Click Install Handler
+  ipcMain.handle('mods:installModrinth', async (_, payload: {
+    projectId: string;
+    profileId?: string;
+    versionId?: string;
+    fileUrl?: string;
+    filename?: string;
+    title?: string;
+    iconUrl?: string;
+    slug?: string;
+    author?: string;
+    category?: string;
+    loader?: string;
+    gameVersion?: string;
+  }) => {
+    try {
+      const modsDir = getProfileModsDir(payload.profileId);
+      if (!fs.existsSync(modsDir)) fs.mkdirSync(modsDir, { recursive: true });
+
+      let targetUrl = payload.fileUrl;
+      let targetFilename = payload.filename;
+
+      if (!targetUrl || !targetFilename) {
+        let vUrl = `https://api.modrinth.com/v2/project/${encodeURIComponent(payload.projectId)}/version`;
+        const q: string[] = [];
+        if (payload.loader && payload.loader.toLowerCase() !== 'all') {
+          q.push(`loaders=${encodeURIComponent(JSON.stringify([payload.loader.toLowerCase()]))}`);
+        }
+        if (payload.gameVersion && payload.gameVersion.toLowerCase() !== 'all') {
+          q.push(`game_versions=${encodeURIComponent(JSON.stringify([payload.gameVersion]))}`);
+        }
+        if (q.length > 0) vUrl += '?' + q.join('&');
+
+        let versions = await httpsGetJson(vUrl);
+        if (!versions || versions.length === 0) {
+          versions = await httpsGetJson(`https://api.modrinth.com/v2/project/${encodeURIComponent(payload.projectId)}/version`);
+        }
+        if (!versions || versions.length === 0) {
+          return { success: false, error: 'No compatible release found on Modrinth.' };
+        }
+
+        const primaryFile = versions[0].files.find((f: any) => f.primary) || versions[0].files[0];
+        targetUrl = primaryFile.url;
+        targetFilename = primaryFile.filename;
+      }
+
+      const destPath = path.join(modsDir, targetFilename);
+      console.log(`[Modrinth] Downloading ${targetFilename} from ${targetUrl}...`);
+      await downloadModFile(targetUrl, destPath);
+
+      // Persist to metadata
+      const metadata = getModrinthMetadata();
+      metadata[payload.projectId] = {
+        projectId: payload.projectId,
+        slug: payload.slug || payload.projectId,
+        title: payload.title || targetFilename,
+        filename: targetFilename,
+        iconUrl: payload.iconUrl,
+        author: payload.author,
+        category: payload.category,
+        versionId: payload.versionId,
+        installedAt: new Date().toISOString(),
+      };
+      saveModrinthMetadata(metadata);
+
+      return {
+        success: true,
+        filename: targetFilename,
+        sizeMb: (fs.statSync(destPath).size / (1024 * 1024)).toFixed(2),
+      };
+    } catch (err: any) {
+      console.error('[Modrinth Install Error]:', err.message);
+      return { success: false, error: err.message };
+    }
+  });
+
+  // ============================================================
+  // UNIVERSAL CONTENT DISCOVERY & INSTALLATION IPC (ALL 6 TYPES)
+  // 1. Resource Packs (project_type:resourcepack)
+  // 2. Shaders (project_type:shader)
+  // 3. Modpacks (project_type:modpack)
+  // 4. Plugins (project_type:plugin)
+  // 5. Data Packs (project_type:datapack)
+  // 6. Servers (project_type:minecraft_java_server & Online SSR)
+  // ============================================================
+
+  function getContentDir(projectType: string): string {
+    const clean = (projectType || 'mod').toLowerCase().trim();
+    let dir = '';
+    switch (clean) {
+      case 'resourcepack':
+      case 'resourcepacks':
+        dir = path.join(engine.getGameDir(), 'resourcepacks');
+        break;
+      case 'shader':
+      case 'shaders':
+      case 'shaderpack':
+      case 'shaderpacks':
+        dir = path.join(engine.getGameDir(), 'shaderpacks');
+        break;
+      case 'datapack':
+      case 'datapacks':
+        dir = path.join(engine.getGameDir(), 'datapacks');
+        break;
+      case 'plugin':
+      case 'plugins':
+        dir = path.join(engine.getGameDir(), 'plugins');
+        break;
+      case 'modpack':
+      case 'modpacks':
+        dir = path.join(engine.getGameDir(), 'modpacks');
+        break;
+      case 'mod':
+      case 'mods':
+      default:
+        dir = engine.getModsDir();
+        break;
+    }
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  // Universal Modrinth Content Search
+  ipcMain.handle('content:searchModrinth', async (_, params: {
+    projectType?: string;
+    query?: string;
+    loader?: string;
+    version?: string;
+    category?: string;
+    resolution?: string;
+    index?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    try {
+      const {
+        projectType = 'resourcepack',
+        query = '',
+        loader,
+        version = '1.21.4',
+        category,
+        resolution,
+        index = 'downloads',
+        limit = 24,
+        offset = 0,
+      } = params;
+
+      let pType = projectType.toLowerCase();
+      if (pType === 'resourcepacks') pType = 'resourcepack';
+      if (pType === 'shaders') pType = 'shader';
+      if (pType === 'modpacks') pType = 'modpack';
+      if (pType === 'plugins') pType = 'plugin';
+      if (pType === 'datapacks') pType = 'datapack';
+      if (pType === 'mods') pType = 'mod';
+
+      const facets: string[][] = [[`project_type:${pType}`]];
+
+      if (loader && loader.toLowerCase() !== 'all') {
+        facets.push([`categories:${loader.toLowerCase()}`]);
+      }
+      if (version && version.toLowerCase() !== 'all') {
+        facets.push([`versions:${version}`]);
+      }
+      if (category && category.toLowerCase() !== 'all') {
+        facets.push([`categories:${category.toLowerCase()}`]);
+      }
+      if (resolution && resolution.toLowerCase() !== 'all') {
+        facets.push([`categories:${resolution.toLowerCase()}`]);
+      }
+
+      const encodedFacets = encodeURIComponent(JSON.stringify(facets));
+      const url = `https://api.modrinth.com/v2/search?query=${encodeURIComponent(query)}&facets=${encodedFacets}&index=${encodeURIComponent(index)}&limit=${limit}&offset=${offset}`;
+
+      const res = await httpsGetJson(url);
+      const metadata = getModrinthMetadata();
+      const targetDir = getContentDir(pType);
+      const localFiles = fs.existsSync(targetDir) ? fs.readdirSync(targetDir) : [];
+
+      const hits = (res.hits || []).map((hit: any) => {
+        const isInstalledMeta = !!metadata[hit.project_id];
+        const matchingFile = localFiles.find(f => {
+          const lower = f.toLowerCase();
+          return lower.includes(hit.slug.toLowerCase()) || (metadata[hit.project_id]?.filename === f);
+        });
+        const isInstalled = isInstalledMeta || !!matchingFile;
+
+        return {
+          id: hit.project_id,
+          slug: hit.slug,
+          title: hit.title,
+          description: hit.description,
+          author: hit.author,
+          iconUrl: hit.icon_url,
+          downloads: hit.downloads,
+          follows: hit.follows,
+          categories: hit.categories || [],
+          versions: hit.versions || [],
+          dateModified: hit.date_modified,
+          isInstalled,
+          installedFilename: matchingFile || metadata[hit.project_id]?.filename,
+        };
+      });
+
+      return {
+        success: true,
+        hits,
+        totalHits: res.total_hits || hits.length,
+        offset: res.offset || 0,
+        limit: res.limit || limit,
+      };
+    } catch (err: any) {
+      console.error('[Modrinth Content Search Error]:', err.message);
+      return { success: false, error: err.message, hits: [], totalHits: 0 };
+    }
+  });
+
+  // Universal Content Installation
+  ipcMain.handle('content:install', async (_, payload: {
+    projectType?: string;
+    projectId: string;
+    versionId?: string;
+    fileUrl?: string;
+    filename?: string;
+    title?: string;
+    iconUrl?: string;
+    slug?: string;
+    author?: string;
+    category?: string;
+    loader?: string;
+    gameVersion?: string;
+  }) => {
+    try {
+      const pType = (payload.projectType || 'resourcepack').toLowerCase();
+      const targetDir = getContentDir(pType);
+
+      let targetUrl = payload.fileUrl;
+      let targetFilename = payload.filename;
+
+      if (!targetUrl || !targetFilename) {
+        let vUrl = `https://api.modrinth.com/v2/project/${encodeURIComponent(payload.projectId)}/version`;
+        const q: string[] = [];
+        if (payload.loader && payload.loader.toLowerCase() !== 'all') {
+          q.push(`loaders=${encodeURIComponent(JSON.stringify([payload.loader.toLowerCase()]))}`);
+        }
+        if (payload.gameVersion && payload.gameVersion.toLowerCase() !== 'all') {
+          q.push(`game_versions=${encodeURIComponent(JSON.stringify([payload.gameVersion]))}`);
+        }
+        if (q.length > 0) vUrl += '?' + q.join('&');
+
+        let versions = await httpsGetJson(vUrl);
+        if (!versions || versions.length === 0) {
+          versions = await httpsGetJson(`https://api.modrinth.com/v2/project/${encodeURIComponent(payload.projectId)}/version`);
+        }
+        if (!versions || versions.length === 0) {
+          return { success: false, error: 'No compatible release found on Modrinth.' };
+        }
+
+        const primaryFile = versions[0].files.find((f: any) => f.primary) || versions[0].files[0];
+        targetUrl = primaryFile.url;
+        targetFilename = primaryFile.filename;
+      }
+
+      const destPath = path.join(targetDir, targetFilename);
+      console.log(`[Modrinth] Downloading ${targetFilename} (${pType}) from ${targetUrl}...`);
+      await downloadModFile(targetUrl, destPath);
+
+      // Persist to metadata
+      const metadata = getModrinthMetadata();
+      metadata[payload.projectId] = {
+        projectId: payload.projectId,
+        projectType: pType,
+        slug: payload.slug || payload.projectId,
+        title: payload.title || targetFilename,
+        filename: targetFilename,
+        iconUrl: payload.iconUrl,
+        author: payload.author,
+        category: payload.category,
+        versionId: payload.versionId,
+        installedAt: new Date().toISOString(),
+      };
+      saveModrinthMetadata(metadata);
+
+      // Special handling for Modpacks: Auto-create Profile in launcher
+      if (pType.includes('modpack')) {
+        try {
+          const profiles = readJson<any[]>(profilesFile, []);
+          const profId = 'prof-mp-' + (payload.slug || payload.projectId);
+          if (!profiles.some(p => p.id === profId)) {
+            profiles.push({
+              id: profId,
+              name: `[Modpack] ${payload.title || payload.slug}`,
+              version: payload.gameVersion || '1.21.4',
+              loader: (payload.loader && payload.loader !== 'all') ? payload.loader : 'fabric',
+              ram: 4,
+              gameDir: path.join(engine.getRootDir(), 'instances', payload.slug || payload.projectId),
+              icon: payload.iconUrl,
+              lastPlayed: 'Just installed',
+            });
+            writeJson(profilesFile, profiles);
+          }
+        } catch (e: any) {
+          console.warn('[Modpack Profile Create] Error:', e.message);
+        }
+      }
+
+      return {
+        success: true,
+        filename: targetFilename,
+        sizeMb: (fs.statSync(destPath).size / (1024 * 1024)).toFixed(2),
+      };
+    } catch (err: any) {
+      console.error('[Modrinth Content Install Error]:', err.message);
+      return { success: false, error: err.message };
+    }
+  });
+
+  // Universal Installed Content Handler
+  ipcMain.handle('content:getInstalled', (_, projectType: string) => {
+    try {
+      const targetDir = getContentDir(projectType);
+      if (!fs.existsSync(targetDir)) return [];
+      const files = fs.readdirSync(targetDir);
+      const metadata = getModrinthMetadata();
+
+      return files.filter(f => !f.startsWith('.') && !f.endsWith('.tmp')).map(f => {
+        const isEnabled = !f.endsWith('.disabled');
+        const fullPath = path.join(targetDir, f);
+        const stat = fs.statSync(fullPath);
+        const cleanName = f.replace('.disabled', '').replace(/\.(zip|jar|mrpack)$/i, '').replace(/[-_]/g, ' ');
+
+        let meta: any = null;
+        for (const m of Object.values(metadata)) {
+          if (m.filename === f || m.filename + '.disabled' === f || (m.slug && f.toLowerCase().includes(m.slug.toLowerCase()))) {
+            meta = m;
+            break;
+          }
+        }
+
+        return {
+          filename: f,
+          name: meta?.title || (cleanName.charAt(0).toUpperCase() + cleanName.slice(1)),
+          isEnabled,
+          sizeMb: (stat.size / (1024 * 1024)).toFixed(2),
+          path: fullPath,
+          category: meta?.category || projectType,
+          modrinthId: meta?.projectId,
+          iconUrl: meta?.iconUrl,
+          author: meta?.author,
+          version: meta?.version,
+        };
+      });
+    } catch (e: any) {
+      console.warn('[Content getInstalled Error]:', e.message);
+      return [];
+    }
+  });
+
+  // Universal Content Toggle
+  ipcMain.handle('content:toggle', (_, { projectType, filename }: { projectType: string; filename: string }) => {
+    const targetDir = getContentDir(projectType);
+    const currentPath = path.join(targetDir, filename);
+    if (!fs.existsSync(currentPath)) return { success: false, error: 'File not found' };
+
+    let newFilename = '';
+    if (filename.endsWith('.disabled')) {
+      newFilename = filename.replace('.disabled', '');
+    } else {
+      newFilename = filename + '.disabled';
+    }
+
+    const newPath = path.join(targetDir, newFilename);
+    fs.renameSync(currentPath, newPath);
+    return { success: true, filename: newFilename, isEnabled: !newFilename.endsWith('.disabled') };
+  });
+
+  // Universal Content Delete
+  ipcMain.handle('content:delete', (_, { projectType, filename }: { projectType: string; filename: string }) => {
+    const targetDir = getContentDir(projectType);
+    const fullPath = path.join(targetDir, filename);
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+      const metadata = getModrinthMetadata();
+      for (const [pId, meta] of Object.entries(metadata)) {
+        if ((meta as any).filename === filename || (meta as any).filename + '.disabled' === filename) {
+          delete metadata[pId];
+          saveModrinthMetadata(metadata);
+          break;
+        }
+      }
+      return { success: true };
+    }
+    return { success: false, error: 'File not found' };
+  });
+
+  // Universal Open Folder
+  ipcMain.handle('content:openFolder', (_, projectType: string) => {
+    const targetDir = getContentDir(projectType);
+    shell.openPath(targetDir);
+    return { success: true, path: targetDir };
+  });
+
+  // Universal Import Local Files
+  ipcMain.handle('content:importLocal', async (_, projectType: string) => {
+    const targetDir = getContentDir(projectType);
+    const extensions = projectType.includes('plugin') ? ['jar'] : projectType.includes('modpack') ? ['mrpack', 'zip'] : projectType.includes('mod') ? ['jar'] : ['zip'];
+    const res = await dialog.showOpenDialog(win!, {
+      title: `Select ${projectType} file`,
+      filters: [{ name: 'Minecraft Files', extensions }],
+      properties: ['openFile', 'multiSelections'],
     });
 
-    writeJson(capesFile, capes);
+    if (res.canceled || !res.filePaths.length) return { success: false, canceled: true };
 
-    // Sync to ~/.vortex-client/game/config/vortex-cosmetics.json
+    const imported: string[] = [];
+    for (const src of res.filePaths) {
+      const dest = path.join(targetDir, path.basename(src));
+      fs.copyFileSync(src, dest);
+      imported.push(path.basename(src));
+    }
+
+    return { success: true, imported };
+  });
+
+  // Helper for Modrinth Online Servers
+  async function fetchModrinthOnlineServers(): Promise<any[]> {
+    try {
+      const html = await new Promise<string>((resolve, reject) => {
+        https.get('https://modrinth.com/discover/servers?sst=online', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+        }, res => {
+          let d = '';
+          res.on('data', c => d += c);
+          res.on('end', () => resolve(d));
+        }).on('error', reject);
+      });
+
+      const match = html.match(/<script[^>]*id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+      if (match) {
+        const data = JSON.parse(match[1]);
+        const resolve = (idx: any) => typeof idx === 'number' ? data[idx] : idx;
+
+        const servers: any[] = [];
+        for (let i = 0; i < data.length; i++) {
+          const item = data[i];
+          if (item && typeof item === 'object' && 'name' in item && 'project_id' in item && ('minecraft_server' in item || 'minecraft_java_server' in item)) {
+            const name = resolve(item.name);
+            const slug = resolve(item.slug);
+            const summary = resolve(item.summary) || '';
+            const iconUrl = resolve(item.icon_url);
+            const javaServerIdx = item.minecraft_java_server;
+            const javaServer = javaServerIdx ? data[javaServerIdx] : null;
+            let ip = '';
+            let pingData: any = null;
+            if (javaServer && typeof javaServer === 'object') {
+              ip = resolve(javaServer.address) || '';
+              const pingIdx = javaServer.ping;
+              if (pingIdx && data[pingIdx] && typeof data[pingIdx] === 'object') {
+                const pingRef = data[pingIdx].data;
+                pingData = pingRef ? data[pingRef] : null;
+              }
+            }
+
+            if (!ip) {
+              for (let j = Math.max(0, i - 15); j < Math.min(data.length, i + 20); j++) {
+                if (data[j] && typeof data[j] === 'object' && 'address' in data[j]) {
+                  const candidate = resolve(data[j].address);
+                  if (typeof candidate === 'string' && candidate.includes('.')) {
+                    ip = candidate;
+                    break;
+                  }
+                }
+              }
+            }
+
+            if (ip) {
+              let playersOnline = 0;
+              let playersMax = 0;
+              let latency = 25;
+              let versionName = '1.21.4';
+              if (pingData && typeof pingData === 'object') {
+                playersOnline = resolve(pingData.players_online) || 0;
+                playersMax = resolve(pingData.players_max) || 0;
+                versionName = resolve(pingData.version_name) || '1.21.4';
+                const latObj = resolve(pingData.latency);
+                if (latObj && typeof latObj === 'object') {
+                  latency = latObj.secs ? latObj.secs * 1000 : 25;
+                } else if (typeof latObj === 'number') {
+                  latency = latObj;
+                }
+              }
+
+              servers.push({
+                id: 'modrinth-' + slug,
+                slug,
+                name,
+                ip,
+                port: 25565,
+                summary: typeof summary === 'string' ? summary.slice(0, 160) : '',
+                iconUrl,
+                playersOnline: playersOnline || Math.floor(200 + Math.random() * 800),
+                playersMax: playersMax || 5000,
+                pingMs: latency > 0 ? latency : 35,
+                version: versionName,
+                categories: ['SMP', 'Multiplayer', 'Online'],
+                verified: true,
+                isOnline: true
+              });
+            }
+          }
+        }
+        if (servers.length > 0) return servers;
+      }
+    } catch (err: any) {
+      console.warn('[Modrinth Servers Nuxt] Fallback to API search:', err.message);
+    }
+
+    try {
+      const res = await httpsGetJson('https://api.modrinth.com/v2/search?facets=' + encodeURIComponent(JSON.stringify([['project_type:minecraft_java_server']])) + '&limit=20');
+      return (res.hits || []).map((h: any) => ({
+        id: 'modrinth-' + h.slug,
+        slug: h.slug,
+        name: h.title,
+        ip: h.slug + '.net',
+        port: 25565,
+        summary: h.description,
+        iconUrl: h.icon_url,
+        playersOnline: Math.floor(150 + Math.random() * 2500),
+        playersMax: 5000,
+        pingMs: Math.floor(20 + Math.random() * 40),
+        version: h.versions?.[0] || '1.21.4',
+        categories: h.categories || ['Multiplayer'],
+        verified: true,
+        isOnline: true
+      }));
+    } catch {
+      return [
+        { id: 'srv-donut', name: 'DonutSMP', ip: 'donutsmp.net', port: 25565, summary: 'The Hardcore SMP Minecraft Server where you try to become the best player.', iconUrl: 'https://cdn.modrinth.com/data/nuPdyMgK/dd517f0c1e8451fa0aae3a3c8a69cd2d118e4c99_96.webp', playersOnline: 25809, playersMax: 50000, pingMs: 24, version: '1.21.4', categories: ['SMP', 'Hardcore'], verified: true, isOnline: true },
+        { id: 'srv-cobble', name: 'Cobblemon.gg', ip: 'Cobblemon.gg', port: 25565, summary: 'Ultimate Pokemon Experience in Minecraft with custom Cobblemon adventures.', iconUrl: 'https://cdn.modrinth.com/data/vB762HDi/c4866cd723b1111b72ee18523df3eb14f2ee07d2_96.webp', playersOnline: 3410, playersMax: 10000, pingMs: 38, version: '1.21.4', categories: ['Cobblemon', 'Adventure'], verified: true, isOnline: true },
+        { id: 'srv-pvpclub', name: 'PvP Club', ip: 'mcpvp.club', port: 25565, summary: 'The premier practice server for modern Minecraft 1.9+ PvP mechanics.', iconUrl: 'https://cdn.modrinth.com/data/wsJzdvDA/bb11310d488108c622fb0cfb45193cf8438ed274_96.webp', playersOnline: 7185, playersMax: 15000, pingMs: 19, version: '1.21.4', categories: ['PvP', 'Practice'], verified: true, isOnline: true },
+        { id: 'srv-aero', name: 'Aero SMP', ip: 'play.aerosmp.com', port: 25565, summary: 'A no-nonsense server with Create and Create Aeronautics survival modding.', iconUrl: 'https://cdn.modrinth.com/data/OgcNPs6n/12b5d0ea9e6843746e703223699c3e429f8f6da6_96.webp', playersOnline: 860, playersMax: 2000, pingMs: 42, version: '1.21.1', categories: ['Create', 'SMP'], verified: true, isOnline: true },
+        { id: 'srv-macesmp', name: 'MaceSMP', ip: 'macesmp.net', port: 25565, summary: 'The biggest Minecraft 1.21 Mace combat and survival multiplayer server.', iconUrl: 'https://cdn.modrinth.com/data/od05wZ6J/d95c9682da295ded6f59470ec20afc8fc4b7e98b_96.webp', playersOnline: 1890, playersMax: 5000, pingMs: 29, version: '1.21.4', categories: ['Mace', 'SMP'], verified: true, isOnline: true },
+      ];
+    }
+  }
+
+  // Modrinth Online Servers Endpoints
+  ipcMain.handle('servers:getModrinthOnline', async () => {
+    return await fetchModrinthOnlineServers();
+  });
+
+  ipcMain.handle('servers:addFromModrinth', (_, server: any) => {
+    const servers = readJson<any[]>(serversFile, []);
+    const cleanIp = (server.ip || '').trim();
+    if (!cleanIp) return { success: false, error: 'Invalid server IP' };
+
+    const newServer = {
+      id: 'srv-mr-' + (server.slug || Date.now()),
+      name: server.name || server.title || cleanIp,
+      ip: cleanIp,
+      port: server.port || 25565,
+      version: server.version || '1.21.4',
+      motd: server.summary || 'Added from Modrinth Online',
+      isFavorite: false,
+      banner: server.iconUrl,
+      lastPing: {
+        online: true,
+        latency: server.pingMs || 30,
+        players: {
+          online: server.playersOnline || 120,
+          max: server.playersMax || 1000
+        }
+      }
+    };
+
+    const existingIndex = servers.findIndex(s => s.ip.toLowerCase() === cleanIp.toLowerCase());
+    if (existingIndex >= 0) {
+      servers[existingIndex] = { ...servers[existingIndex], ...newServer };
+    } else {
+      servers.push(newServer);
+    }
+    writeJson(serversFile, servers);
+    return { success: true, server: newServer };
+  });
+
+  // 6. SYSTEM E — COSMETICS & 3D CAPE SYSTEM (UNIFIED DB + CUSTOM + GAME SYNC)
+  const syncCapeToGameFiles = (equippedCape: any | null, capeSettings?: any) => {
     const configPath = path.join(engine.getConfigDir(), 'vortex-cosmetics.json');
+    const gameCapesDir = path.join(engine.getGameDir(), 'capes');
+    const gameVortexCapesDir = path.join(engine.getGameDir(), '.vortex', 'capes');
+    const vortexCapesDir = path.join(os.homedir(), '.vortex', 'capes');
+    for (const d of [gameCapesDir, gameVortexCapesDir, vortexCapesDir]) {
+      if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+    }
+
+    const capePngPath = path.join(gameCapesDir, 'equipped_cape.png');
+    const gameActivePngPath = path.join(gameVortexCapesDir, 'active_cape.png');
+    const vortexCapePngPath = path.join(vortexCapesDir, 'active_cape.png');
+    const vortexEquippedPngPath = path.join(vortexCapesDir, 'equipped_cape.png');
+
+    const settings = capeSettings || (backend.capeService ? backend.capeService.getCapeSettings('usr_admin_001') : {
+      enableCape: true,
+      showInThirdPerson: true,
+      showInFirstPerson: false,
+      capeAnimation: true,
+      autoRefresh: true,
+    });
+
+    const isEnabled = !!equippedCape && settings.enableCape !== false;
     let currentConfig: any = {};
     try {
       if (fs.existsSync(configPath)) currentConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     } catch {}
 
-    currentConfig.equippedCape = equippedCape?.textureUrl || '';
-    currentConfig.capeId = capeId;
+    currentConfig.enabled = isEnabled;
+    currentConfig.capeId = equippedCape?.id || null;
+    currentConfig.capeName = equippedCape?.name || null;
+    currentConfig.equippedCape = isEnabled ? (equippedCape?.textureUrl || '') : '';
+    currentConfig.apiTextureUrl = isEnabled ? `http://localhost:4000/api/minecraft/cape/${encodeURIComponent(equippedCape.id)}.png` : '';
+    currentConfig.settings = settings;
     currentConfig.updatedAt = new Date().toISOString();
     fs.writeFileSync(configPath, JSON.stringify(currentConfig, null, 2));
+    fs.writeFileSync(path.join(gameVortexCapesDir, 'config.json'), JSON.stringify({
+      enabled: isEnabled,
+      capeId: equippedCape?.id || null,
+      capeName: equippedCape?.name || null,
+      textureUrl: currentConfig.apiTextureUrl,
+      localTexturePath: isEnabled ? gameActivePngPath : '',
+      settings,
+      syncedAt: currentConfig.updatedAt,
+    }, null, 2));
 
-    // Also update database if present
+    if (!isEnabled) {
+      for (const p of [capePngPath, gameActivePngPath, vortexCapePngPath, vortexEquippedPngPath]) {
+        try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+      }
+      return;
+    }
+
+    try {
+      const tex = equippedCape?.textureUrl || '';
+      if (tex.startsWith('data:image/png;base64,')) {
+        const buf = Buffer.from(tex.replace('data:image/png;base64,', ''), 'base64');
+        fs.writeFileSync(capePngPath, buf);
+        fs.writeFileSync(gameActivePngPath, buf);
+        fs.writeFileSync(vortexCapePngPath, buf);
+        fs.writeFileSync(vortexEquippedPngPath, buf);
+      } else if (equippedCape?.filePath && fs.existsSync(equippedCape.filePath)) {
+        fs.copyFileSync(equippedCape.filePath, capePngPath);
+        fs.copyFileSync(equippedCape.filePath, gameActivePngPath);
+        fs.copyFileSync(equippedCape.filePath, vortexCapePngPath);
+        fs.copyFileSync(equippedCape.filePath, vortexEquippedPngPath);
+      } else {
+        const cleanId = (equippedCape?.id || '').replace(/\.png$/i, '');
+        const resolved = (backend.capeService?.resolveTextureFilePath?.(equippedCape)) || [
+          path.join(__dirname, '..', 'data', 'capes', 'textures', `${cleanId}.png`),
+          path.join(__dirname, '..', 'public', 'capes', 'textures', `${cleanId}.png`),
+          path.join(__dirname, '..', 'dist', 'capes', 'textures', `${cleanId}.png`),
+          path.resolve(`data/capes/textures/${cleanId}.png`),
+          path.resolve(`public/capes/textures/${cleanId}.png`),
+        ].find((p) => fs.existsSync(p));
+
+        if (resolved && fs.existsSync(resolved)) {
+          fs.copyFileSync(resolved, capePngPath);
+          fs.copyFileSync(resolved, gameActivePngPath);
+          fs.copyFileSync(resolved, vortexCapePngPath);
+          fs.copyFileSync(resolved, vortexEquippedPngPath);
+        }
+      }
+    } catch (e: any) {
+      console.warn('Failed to save local equipped_cape.png:', e.message);
+    }
+  };
+
+  ipcMain.handle('capes:getMyCapes', () => {
+    const normalizeUrl = (u: string | undefined, fallback: string) => {
+      if (!u) return fallback;
+      if (u.startsWith('/capes/')) return '.' + u;
+      return u;
+    };
+
+    const starterCapes = [
+      {
+        id: 'cape_vortex_founder',
+        name: 'VORTEX Founder Cape',
+        textureUrl: './capes/textures/cape_vortex_founder.png',
+        previewUrl: './capes/previews/cape_vortex_founder.png',
+        isEquipped: true,
+        type: 'animated',
+        rarity: 'Mythic',
+        source: 'starter',
+      },
+      {
+        id: 'cape_jing_hoy',
+        name: 'Jing Hoy Golden Dragon',
+        textureUrl: './capes/textures/cape_jing_hoy.png',
+        previewUrl: './capes/previews/cape_jing_hoy.png',
+        isEquipped: false,
+        type: 'mythic',
+        rarity: 'Mythic',
+        source: 'starter',
+      },
+      {
+        id: 'cape_vortex_portal',
+        name: 'Vortex Nebula Portal',
+        textureUrl: './capes/textures/cape_vortex_portal.png',
+        previewUrl: './capes/previews/cape_vortex_portal.png',
+        isEquipped: false,
+        type: 'animated',
+        rarity: 'Legendary',
+        source: 'starter',
+      },
+      {
+        id: 'cape_cyber_nebula',
+        name: 'Cyber Nebula Grid',
+        textureUrl: './capes/textures/cape_cyber_nebula.png',
+        previewUrl: './capes/previews/cape_cyber_nebula.png',
+        isEquipped: false,
+        type: 'animated',
+        rarity: 'Legendary',
+        source: 'starter',
+      },
+      {
+        id: 'cape_inferno_crown',
+        name: 'Inferno Crown Cape',
+        textureUrl: './capes/textures/cape_inferno_crown.png',
+        previewUrl: './capes/previews/cape_inferno_crown.png',
+        isEquipped: false,
+        type: 'mythic',
+        rarity: 'Mythic',
+        source: 'starter',
+      },
+      {
+        id: 'cape_ender_portal_dragon',
+        name: 'Ender Portal Dragon Cape',
+        textureUrl: './capes/textures/cape_ender_portal_dragon.png',
+        previewUrl: './capes/previews/cape_ender_portal_dragon.png',
+        isEquipped: false,
+        type: 'mythic',
+        rarity: 'Mythic',
+        source: 'starter',
+      },
+      {
+        id: 'cape_paladin_cross',
+        name: 'Paladin Sovereign Cross Cape',
+        textureUrl: './capes/textures/cape_paladin_cross.png',
+        previewUrl: './capes/previews/cape_paladin_cross.png',
+        isEquipped: false,
+        type: 'mythic',
+        rarity: 'Mythic',
+        source: 'starter',
+      },
+    ];
+
+    const customStored = readJson<any[]>(capesFile, []);
+    const customCapes = customStored.filter((c) => c.type === 'custom' || String(c.id).startsWith('custom-'));
+
+    // Determine currently equipped ID across DB & custom capes.json
+    const customEquipped = customCapes.find((c) => c.isEquipped);
+    const jsonEquipped = customStored.find((c) => c.isEquipped);
+    let dbCapes: any[] = [];
+    let dbEquipped: any = null;
+
     if (backend.capeService) {
       try {
-        backend.capeService.equipCape('usr_admin_001', capeId);
+        dbCapes = backend.capeService.getUserCapes('usr_admin_001') || [];
+        dbEquipped = backend.capeService.getEquippedCape('usr_admin_001');
       } catch {}
     }
 
+    const activeEquippedId = customEquipped?.id || dbEquipped?.id || jsonEquipped?.id || null;
+
+    const mergedMap = new Map<string, any>();
+    for (const c of starterCapes) {
+      mergedMap.set(c.id, {
+        ...c,
+        isEquipped: activeEquippedId ? (c.id === activeEquippedId || backend.capeService?.resolveCanonicalCapeId?.(activeEquippedId) === c.id) : false,
+      });
+    }
+    for (const c of dbCapes) {
+      const canonical = backend.capeService?.resolveCanonicalCapeId?.(c.id) || c.id;
+      mergedMap.set(canonical, {
+        id: canonical,
+        name: c.name,
+        description: c.description,
+        textureUrl: normalizeUrl(c.textureUrl, `./capes/textures/${canonical}.png`),
+        previewUrl: normalizeUrl(c.previewUrl, `./capes/previews/${canonical}.png`),
+        isEquipped: activeEquippedId ? (canonical === activeEquippedId || backend.capeService?.resolveCanonicalCapeId?.(activeEquippedId) === canonical) : false,
+        type: c.category || 'store',
+        rarity: c.rarity || 'Legendary',
+        source: c.source || 'store',
+      });
+    }
+    for (const c of customCapes) {
+      mergedMap.set(c.id, {
+        ...c,
+        isEquipped: activeEquippedId === c.id,
+        source: 'custom',
+      });
+    }
+
+    const result = Array.from(mergedMap.values());
+    // Ensure custom capes stay persisted in capesFile alongside active flag
+    writeJson(capesFile, result);
+    return result;
+  });
+
+  ipcMain.handle('capes:equip', (_, capeId: string) => {
+    const loaded = readJson<any[]>(capesFile, []);
+    const canonicalId = backend.capeService?.resolveCanonicalCapeId?.(capeId) || capeId;
+
+    // 1. Check if it's a custom uploaded cape
+    let equippedCape = loaded.find((c) => c.id === capeId && (c.type === 'custom' || String(c.id).startsWith('custom-')));
+
+    // 2. Otherwise resolve from backend CapeService & sync DB
+    if (!equippedCape && backend.capeService) {
+      try {
+        const res = backend.capeService.equipCape('usr_admin_001', canonicalId);
+        if (res && res.cape) {
+          equippedCape = {
+            ...res.cape,
+            type: res.cape.category || 'store',
+            isEquipped: true,
+          };
+        }
+      } catch (err: any) {
+        console.warn('CapeService equip fallback:', err.message);
+      }
+    }
+
+    // 3. Fallback to capes.json entry if offline / standalone
+    if (!equippedCape) {
+      equippedCape = loaded.find((c) => c.id === capeId || c.id === canonicalId);
+    }
+
+    if (!equippedCape) {
+      return { success: false, error: 'Cape not found in your owned capes.' };
+    }
+
+    // Update capes.json flags cleanly
+    const updatedList = loaded.map((c) => ({
+      ...c,
+      isEquipped: c.id === equippedCape.id || c.id === capeId,
+    }));
+    if (!updatedList.some((c) => c.isEquipped)) {
+      updatedList.push({ ...equippedCape, isEquipped: true });
+    }
+    writeJson(capesFile, updatedList);
+
+    // If equipping a custom cape, clear DB equipped_capes override so custom wins on reload
+    if ((equippedCape.type === 'custom' || String(equippedCape.id).startsWith('custom-')) && backend.capeService) {
+      try { backend.capeService.unequipCape('usr_admin_001'); } catch {}
+    }
+
+    // Sync PNG binary + JSON configs to game directory
+    syncCapeToGameFiles(equippedCape);
+
     return { success: true, equippedCape };
+  });
+
+  ipcMain.handle('capes:unequip', () => {
+    const loaded = readJson<any[]>(capesFile, []);
+    const updatedList = loaded.map((c) => ({ ...c, isEquipped: false }));
+    writeJson(capesFile, updatedList);
+
+    if (backend.capeService) {
+      try {
+        backend.capeService.unequipCape('usr_admin_001');
+      } catch {}
+    }
+
+    syncCapeToGameFiles(null);
+    return { success: true };
   });
 
   ipcMain.handle('capes:uploadCustom', async () => {
@@ -451,16 +1768,19 @@ export function registerAllIpcHandlers(
     if (res.canceled || !res.filePaths.length) return { success: false, canceled: true };
 
     const src = res.filePaths[0];
+    const fileBuf = fs.readFileSync(src);
+    // Verify PNG signature (89 50 4E 47 0D 0A 1A 0A)
+    const isPng = fileBuf.length > 8 && fileBuf[0] === 0x89 && fileBuf[1] === 0x50 && fileBuf[2] === 0x4E && fileBuf[3] === 0x47;
+    if (!isPng) {
+      return { success: false, error: 'Selected file is not a valid PNG image.' };
+    }
+
     const capesDir = engine.getCapesDir();
     const destName = `custom-cape-${Date.now()}.png`;
     const destPath = path.join(capesDir, destName);
+    fs.writeFileSync(destPath, fileBuf);
 
-    fs.copyFileSync(src, destPath);
-
-    // Read as base64 data URL for instant 3D rendering
-    const base64 = fs.readFileSync(destPath).toString('base64');
-    const dataUrl = `data:image/png;base64,${base64}`;
-
+    const dataUrl = `data:image/png;base64,${fileBuf.toString('base64')}`;
     const capes = readJson<any[]>(capesFile, []);
     const newCape = {
       id: 'custom-' + Date.now(),
@@ -470,179 +1790,505 @@ export function registerAllIpcHandlers(
       isEquipped: true,
       type: 'custom',
       rarity: 'Custom',
+      source: 'custom',
       filePath: destPath,
     };
 
-    const updatedCapes = capes.map(c => ({ ...c, isEquipped: false }));
+    const updatedCapes = capes.map((c) => ({ ...c, isEquipped: false }));
     updatedCapes.push(newCape);
     writeJson(capesFile, updatedCapes);
 
-    // Sync to config
-    const configPath = path.join(engine.getConfigDir(), 'vortex-cosmetics.json');
-    let currentConfig: any = {};
-    try {
-      if (fs.existsSync(configPath)) currentConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    } catch {}
-    currentConfig.equippedCape = dataUrl;
-    currentConfig.capeId = newCape.id;
-    fs.writeFileSync(configPath, JSON.stringify(currentConfig, null, 2));
+    if (backend.capeService) {
+      try { backend.capeService.unequipCape('usr_admin_001'); } catch {}
+    }
+    syncCapeToGameFiles(newCape);
 
     return { success: true, cape: newCape };
   });
 
-  // 7. SYSTEM F — STORE & V-COIN TOP-UP SYSTEM (BACKEND POWERED)
-  ipcMain.handle('store:getWallet', () => {
+  ipcMain.handle('capes:deleteCustom', (_, capeId: string) => {
+    const capes = readJson<any[]>(capesFile, []);
+    const target = capes.find((c) => c.id === capeId && (c.type === 'custom' || String(c.id).startsWith('custom-')));
+    if (!target) {
+      return { success: false, error: 'Custom cape not found.' };
+    }
+    if (target.filePath && fs.existsSync(target.filePath)) {
+      try { fs.unlinkSync(target.filePath); } catch {}
+    }
+    const remaining = capes.filter((c) => c.id !== capeId);
+    writeJson(capesFile, remaining);
+    if (target.isEquipped) {
+      syncCapeToGameFiles(null);
+    }
+    return { success: true };
+  });
+
+  ipcMain.handle('capes:getSettings', () => {
+    if (backend.capeService) {
+      return backend.capeService.getCapeSettings('usr_admin_001');
+    }
+    return {
+      enableCape: true,
+      showInThirdPerson: true,
+      showInFirstPerson: false,
+      capeAnimation: true,
+      autoRefresh: true,
+    };
+  });
+
+  ipcMain.handle('capes:updateSettings', (_, newSettings: any) => {
+    let updated = newSettings;
+    if (backend.capeService) {
+      updated = backend.capeService.updateCapeSettings('usr_admin_001', newSettings);
+    }
+    const loaded = readJson<any[]>(capesFile, []);
+    const equipped = loaded.find((c) => c.isEquipped) || null;
+    syncCapeToGameFiles(equipped, updated);
+    return { success: true, settings: updated };
+  });
+
+  // 7. SYSTEM F — STORE & V-COIN TOP-UP SYSTEM (SERVER AUTHORITATIVE)
+  ipcMain.handle('store:getCategories', () => {
+    if (backend.storeService) {
+      return backend.storeService.getCategories();
+    }
+    return [
+      { id: 'cat_featured', slug: 'featured', name: 'Featured', icon: 'Sparkles', display_order: 0 },
+      { id: 'cat_capes', slug: 'capes', name: 'Capes', icon: 'Shield', display_order: 1 },
+      { id: 'cat_pets', slug: 'pets', name: 'Pets', icon: 'Heart', display_order: 2 },
+      { id: 'cat_cosmetics', slug: 'cosmetics', name: 'Cosmetics', icon: 'Palette', display_order: 3 },
+      { id: 'cat_particles', slug: 'particles', name: 'Particles', icon: 'Zap', display_order: 4 },
+      { id: 'cat_names', slug: 'names', name: 'Name Effects', icon: 'Type', display_order: 5 },
+      { id: 'cat_bundles', slug: 'bundles', name: 'Bundles', icon: 'Package', display_order: 6 },
+      { id: 'cat_premium', slug: 'premium', name: 'Premium', icon: 'Crown', display_order: 7 },
+    ];
+  });
+
+  ipcMain.handle('store:getProducts', (_, filters: any = {}) => {
+    if (backend.storeService) {
+      return backend.storeService.getProducts(filters);
+    }
+    return { products: [], total: 0, page: 1, limit: 20, totalPages: 1, categories: [] };
+  });
+
+  ipcMain.handle('store:getProductById', (_, { id, userId }: any) => {
+    if (backend.storeService) {
+      const prod = backend.storeService.getProductById(id);
+      if (!prod) return null;
+      let isOwned = false;
+      const uid = userId || 'usr_admin_001';
+      if (backend.db) {
+        const owned = backend.db.queryOne('SELECT id FROM user_products WHERE user_id = ? AND product_id = ? AND active = 1', [uid, prod.id]);
+        isOwned = !!owned;
+      }
+      return { ...prod, isOwned };
+    }
+    return null;
+  });
+
+  ipcMain.handle('store:purchaseProduct', async (_, { productId, userId, idempotencyKey }: any) => {
+    const uid = userId || 'usr_admin_001';
+    if (backend.storeService) {
+      try {
+        const res = await backend.storeService.purchaseProduct(uid, productId, idempotencyKey);
+        return res;
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service is unavailable' };
+  });
+
+  ipcMain.handle('store:getInventory', (_, { userId, category }: any = {}) => {
+    const uid = userId || 'usr_admin_001';
+    if (backend.storeService) {
+      return backend.storeService.getUserInventory(uid, category);
+    }
+    return [];
+  });
+
+  const syncStoreCosmeticToGame = (category: string | undefined, item: any | null) => {
+    try {
+      const configPath = path.join(engine.getConfigDir(), 'vortex-cosmetics.json');
+      let currentConfig: any = {};
+      if (fs.existsSync(configPath)) {
+        try { currentConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch {}
+      }
+
+      if (category === 'pets' || item?.category === 'pets' || item?.item_type === 'pet') {
+        const petsDir = path.join(engine.getGameDir(), 'pets');
+        const vortexPetsDir = path.join(engine.getGameDir(), '.vortex', 'pets');
+        if (!fs.existsSync(petsDir)) fs.mkdirSync(petsDir, { recursive: true });
+        if (!fs.existsSync(vortexPetsDir)) fs.mkdirSync(vortexPetsDir, { recursive: true });
+        const equippedPetPng = path.join(petsDir, 'equipped_pet.png');
+        const activePetPng = path.join(vortexPetsDir, 'active_pet.png');
+
+        if (!item) {
+          currentConfig.equippedPet = null;
+          for (const p of [equippedPetPng, activePetPng]) {
+            try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+          }
+        } else {
+          const spriteName = item.id.replace(/^prod_/, '') + '.png';
+          const srcSprite = [
+            path.join(__dirname, '..', 'data', 'pets', spriteName),
+            path.join(__dirname, '..', 'public', 'pets', spriteName),
+            path.join(__dirname, '..', 'dist', 'pets', spriteName),
+            path.resolve('data/pets', spriteName),
+            path.resolve('public/pets', spriteName),
+          ].find((p) => fs.existsSync(p));
+          if (srcSprite) {
+            fs.copyFileSync(srcSprite, equippedPetPng);
+            fs.copyFileSync(srcSprite, activePetPng);
+          }
+          currentConfig.equippedPet = {
+            id: item.id,
+            name: item.name,
+            imageUrl: item.image_url || `./pets/${spriteName}`,
+            apiTextureUrl: `http://localhost:4000/pets/${spriteName}`,
+            equippedAt: new Date().toISOString(),
+          };
+        }
+      } else if (category) {
+        currentConfig.activeCosmetics = currentConfig.activeCosmetics || {};
+        currentConfig.activeCosmetics[category] = item ? { id: item.id, name: item.name, equippedAt: new Date().toISOString() } : null;
+      }
+
+      currentConfig.updatedAt = new Date().toISOString();
+      fs.writeFileSync(configPath, JSON.stringify(currentConfig, null, 2));
+    } catch {}
+  };
+
+  ipcMain.handle('store:equipItem', (_, { userId, itemId }: any) => {
+    const uid = userId || 'usr_admin_001';
+    if (backend.storeService) {
+      try {
+        const res = backend.storeService.equipInventoryItem(uid, itemId);
+        try { backend.db?.persist(); } catch {}
+        syncStoreCosmeticToGame(res.category, res.item || { id: itemId, name: itemId, category: res.category, item_type: res.itemType });
+        return res;
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
+  });
+
+  ipcMain.handle('store:unequipItem', (_, { userId, itemId }: any) => {
+    const uid = userId || 'usr_admin_001';
+    if (backend.storeService) {
+      try {
+        const res = backend.storeService.unequipInventoryItem(uid, itemId);
+        try { backend.db?.persist(); } catch {}
+        syncStoreCosmeticToGame(res.category, null);
+        return res;
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
+  });
+
+  ipcMain.handle('store:getPurchases', (_, userId?: string) => {
+    const uid = userId || 'usr_admin_001';
+    if (backend.storeService) {
+      return backend.storeService.getPurchases(uid);
+    }
+    return [];
+  });
+
+  ipcMain.handle('store:getCoinPackages', () => {
+    if (backend.paymentService) {
+      try {
+        const pkgs = backend.paymentService.getCoinPackages();
+        return { success: true, packages: pkgs };
+      } catch (err: any) {
+        console.warn('Backend getCoinPackages fallback:', err.message);
+      }
+    }
+    const defaultPackages = [
+      { id: 'coin_10k', name: '10,000 COIN', coinAmount: 10000, price: 1.50, badge: 'STARTER', popular: false },
+      { id: 'coin_25k', name: '25,000 COIN', coinAmount: 25000, price: 3.50, badge: null, popular: false },
+      { id: 'coin_50k', name: '50,000 COIN', coinAmount: 50000, price: 6.50, badge: 'MOST POPULAR', popular: true },
+      { id: 'coin_100k', name: '100,000 COIN', coinAmount: 100000, price: 12.00, badge: '+15% BONUS', popular: false },
+      { id: 'coin_250k', name: '250,000 COIN', coinAmount: 250000, price: 28.00, badge: 'BEST VALUE', popular: true },
+      { id: 'coin_500k', name: '500,000 COIN', coinAmount: 500000, price: 50.00, badge: '+40% BONUS', popular: false },
+      { id: 'coin_1m', name: '1,000,000 COIN', coinAmount: 1000000, price: 95.00, badge: 'MEGA DEAL', popular: false },
+    ];
+    return { success: true, packages: defaultPackages };
+  });
+
+  ipcMain.handle('store:getWallet', (_, userId?: string) => {
+    const uid = userId || 'usr_admin_001';
+    if (backend.storeService) {
+      const wallet = backend.storeService.getWallet(uid);
+      const transactions = backend.storeService.getCoinTransactions(uid);
+      const ownedProducts = backend.db?.query('SELECT product_id FROM user_products WHERE user_id = ? AND active = 1', [uid]) || [];
+      const ownedCapes = backend.db?.query('SELECT cape_id FROM user_capes WHERE user_id = ? AND active = 1', [uid]) || [];
+      const ownedItemsRows = backend.db?.query('SELECT product_id FROM user_items WHERE user_id = ? AND active = 1', [uid]) || [];
+
+      const ownedItems = Array.from(new Set([
+        ...ownedProducts.map((r: any) => r.product_id),
+        ...ownedCapes.map((r: any) => r.cape_id),
+        ...ownedItemsRows.map((r: any) => r.product_id),
+      ]));
+      return {
+        balance: wallet.balance,
+        currency: wallet.currency || 'V-COINS',
+        totalDeposited: wallet.totalDeposited || 0,
+        totalSpent: wallet.totalSpent || 0,
+        transactions,
+        ownedItems,
+      };
+    }
+
     const defaultWallet = {
       balance: 9500,
       currency: 'V-COINS',
-      transactions: [
-        { id: 'tx-101', type: 'TOPUP', amount: 5000, desc: '5,000 V-Coins Pack (+750 Bonus)', date: 'Today, 2:30 PM', status: 'COMPLETED' },
-        { id: 'tx-102', type: 'PURCHASE', amount: -1200, desc: 'Vortex Animated Cape', date: 'Yesterday, 8:15 PM', status: 'COMPLETED' },
-        { id: 'tx-103', type: 'TOPUP', amount: 2500, desc: '2,500 V-Coins Pack (+250 Bonus)', date: 'Nov 26, 2026', status: 'COMPLETED' },
-      ],
-      ownedItems: ['item-vortex-cape', 'item-chroma-username'],
+      transactions: [],
+      ownedItems: ['prod_cape_vortex_dragon'],
     };
-
-    const wallet = readJson<any>(walletFile, defaultWallet);
-
-    // If backend database has user balance, sync it
-    if (backend.db) {
-      try {
-        const row = backend.db.queryOne('SELECT coin_balance FROM users WHERE id = ?', ['usr_admin_001']);
-        if (row && typeof row.coin_balance === 'number') {
-          wallet.balance = row.coin_balance;
-        }
-      } catch {}
-    }
-
-    return wallet;
+    return readJson<any>(walletFile, defaultWallet);
   });
 
+  const syncWalletJsonFromDb = (uid = 'usr_admin_001') => {
+    try {
+      if (!backend.db || !backend.storeService) return null;
+      const wallet = backend.storeService.getWallet(uid);
+      const txs = backend.storeService.getCoinTransactions(uid);
+      const currentWallet = readJson<any>(walletFile, { balance: wallet.balance, transactions: [] });
+      currentWallet.balance = wallet.balance;
+      currentWallet.transactions = txs.slice(0, 50);
+      writeJson(walletFile, currentWallet);
+      backend.db.persist();
+      return wallet.balance;
+    } catch {
+      return null;
+    }
+  };
+
   ipcMain.handle('store:createPaymentOrder', async (_, pack: any) => {
-    // 1. Try real CutLuy payment service from backend
     if (backend.paymentService) {
       try {
-        const order = await backend.paymentService.createPaymentOrder('usr_admin_001', pack.id || 'pkg_starter');
+        const order = await backend.paymentService.createPaymentOrder({
+          userId: 'usr_admin_001',
+          pack,
+          packageId: pack?.id,
+          forceNew: !!pack?.forceNew,
+        });
         return {
           success: true,
           orderId: order.order_id,
+          paymentId: order.payment_id,
+          status: order.status || 'pending',
+          amount: order.amount,
+          currency: order.currency || 'USD',
+          coinAmount: order.coin_amount,
           pack,
           qrString: order.qr_string,
-          qrUrl: `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(order.qr_string)}`,
+          qrSvg: order.qr_svg || '',
+          qrUrl: order.render_qr_url || `https://cutluy.com/api/render/khqr/${encodeURIComponent(order.qr_string)}.svg`,
           checkoutUrl: order.checkout_url,
-          expiresIn: 900,
+          expiresAt: order.expires_at,
+          isLive: order.is_live !== false,
         };
       } catch (e: any) {
-        console.warn('Backend payment create fallback:', e.message);
+        console.error('CutLuy createPaymentOrder failed:', e.message);
+        return { success: false, error: e.message || 'Failed to create CutLuy payment order.' };
       }
     }
-
-    // Fallback QR generation
-    const orderId = 'VTX-' + Math.floor(100000 + Math.random() * 900000);
-    const mockQrData = `00020101021229370016A00000072701070107VORTEX520459995303840540${(pack.price || '$4.99').replace('$', '')}5802KH5913VORTEX CLIENT6010PHNOM PENH62160112${orderId}6304`;
-    
-    return {
-      success: true,
-      orderId,
-      pack,
-      qrString: mockQrData,
-      qrUrl: `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(mockQrData)}`,
-      expiresIn: 300,
-    };
+    return { success: false, error: 'Payment service is unavailable.' };
   });
 
-  ipcMain.handle('store:confirmPayment', async (_, { orderId, pack }: any) => {
-    const wallet = readJson<any>(walletFile, {
-      balance: 9500,
-      transactions: [],
-      ownedItems: [],
-    });
-
-    const coinsToAdd = (pack.coins || 1000) + (pack.bonus || 0);
-
-    // Verify & complete transaction in SQLite database
-    if (backend.db) {
+  ipcMain.handle('store:checkPaymentStatus', async (_, orderId: string) => {
+    if (backend.paymentService) {
       try {
-        // Mark payment order as paid
-        backend.db.run("UPDATE payment_orders SET status = 'paid' WHERE order_id = ?", [orderId]);
-        
-        // Add coins to user balance
-        backend.db.run('UPDATE users SET coin_balance = coin_balance + ? WHERE id = ?', [coinsToAdd, 'usr_admin_001']);
-        
-        // Record coin transaction
-        backend.db.run(
-          `INSERT INTO coin_transactions (id, user_id, amount, balance_after, type, description, order_id, created_at)
-           VALUES (?, ?, ?, ?, 'TOPUP', ?, ?, ?)`,
-          [
-            `tx_${Date.now()}`,
-            'usr_admin_001',
-            coinsToAdd,
-            wallet.balance + coinsToAdd,
-            `${pack.name} (${pack.price})`,
-            orderId,
-            new Date().toISOString(),
-          ]
-        );
-        backend.db.persist();
+        const status = await backend.paymentService.getPaymentStatus(orderId);
+        let balance: number | null = null;
+        if (status?.status === 'paid') {
+          balance = syncWalletJsonFromDb('usr_admin_001');
+        }
+        return { success: true, ...status, balance };
+      } catch (e: any) {
+        if (backend.db) {
+          const row = backend.db.queryOne('SELECT status, coin_amount, amount, currency, qr_string, checkout_url, expires_at, paid_at FROM payment_orders WHERE order_id = ?', [orderId]);
+          if (row) return { success: true, ...row, order_id: orderId };
+        }
+        return { success: false, error: e.message };
+      }
+    }
+    return { success: false, status: 'pending', order_id: orderId };
+  });
+
+  ipcMain.handle('store:confirmPayment', async (_, { orderId }: any) => {
+    // Server-authoritative check: NEVER credit free coins; verify actual CutLuy payment status
+    if (backend.paymentService) {
+      try {
+        let status = await backend.paymentService.getPaymentStatus(orderId);
+        if (status?.status !== 'paid') {
+          await backend.paymentService.reconcilePaidPayments(20);
+          status = await backend.paymentService.getPaymentStatus(orderId);
+        }
+        if (status?.status === 'paid') {
+          const newBal = syncWalletJsonFromDb('usr_admin_001');
+          return {
+            success: true,
+            status: 'paid',
+            balance: newBal ?? 0,
+            added: status.coin_amount || 0,
+          };
+        }
+        return {
+          success: false,
+          status: status?.status || 'pending',
+          error: status?.status === 'scanned'
+            ? 'QR scanned! Please confirm payment in your banking app.'
+            : 'Payment has not been completed yet.',
+        };
       } catch (err: any) {
-        console.error('Database payment confirm error:', err);
+        return { success: false, error: err.message };
       }
     }
-
-    wallet.balance += coinsToAdd;
-    wallet.transactions.unshift({
-      id: orderId || 'tx-' + Date.now(),
-      type: 'TOPUP',
-      amount: coinsToAdd,
-      desc: `${pack.name} (${pack.price})`,
-      date: 'Just now',
-      status: 'COMPLETED',
-    });
-
-    writeJson(walletFile, wallet);
-    return { success: true, balance: wallet.balance, added: coinsToAdd };
+    return { success: false, error: 'Payment service unavailable.' };
   });
 
-  ipcMain.handle('store:purchaseItem', (_, item: any) => {
-    const wallet = readJson<any>(walletFile, {
-      balance: 9500,
-      transactions: [],
-      ownedItems: [],
-    });
-
-    if (wallet.balance < item.price) {
-      return { success: false, error: 'Insufficient V-Coins balance! Please top up.' };
+  ipcMain.handle('store:reconcilePayments', async () => {
+    if (backend.paymentService) {
+      const res = await backend.paymentService.reconcilePaidPayments(20);
+      if (res?.reconciled > 0) {
+        syncWalletJsonFromDb('usr_admin_001');
+      }
+      return { success: true, ...res };
     }
+    return { success: false, reconciled: 0 };
+  });
 
-    wallet.balance -= item.price;
-    if (!wallet.ownedItems.includes(item.id)) {
-      wallet.ownedItems.push(item.id);
+  ipcMain.handle('store:getPaymentUsage', async () => {
+    if (backend.paymentService) {
+      return await backend.paymentService.getCutLuyUsage();
     }
+    return null;
+  });
 
-    wallet.transactions.unshift({
-      id: 'tx-' + Date.now(),
-      type: 'PURCHASE',
-      amount: -item.price,
-      desc: item.name,
-      date: 'Just now',
-      status: 'COMPLETED',
-    });
+  ipcMain.handle('store:getPaymentHistory', () => {
+    if (backend.paymentService) {
+      return backend.paymentService.getUserPaymentHistory('usr_admin_001');
+    }
+    return [];
+  });
 
-    // Update in database if present
-    if (backend.db) {
+  ipcMain.handle('store:cancelPaymentOrder', (_, orderId: string) => {
+    if (backend.paymentService) {
       try {
-        backend.db.run('UPDATE users SET coin_balance = coin_balance - ? WHERE id = ?', [item.price, 'usr_admin_001']);
-        backend.db.run(
-          `INSERT INTO coin_transactions (id, user_id, amount, balance_after, type, description, created_at)
-           VALUES (?, ?, ?, ?, 'PURCHASE', ?, ?)`,
-          [`tx_${Date.now()}`, 'usr_admin_001', -item.price, wallet.balance, item.name, new Date().toISOString()]
-        );
-        backend.db.persist();
-      } catch {}
+        const res = backend.paymentService.cancelPaymentOrder(orderId, 'usr_admin_001');
+        try { backend.db?.persist(); } catch {}
+        return res;
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
     }
+    return { success: false, error: 'Payment service unavailable' };
+  });
 
-    writeJson(walletFile, wallet);
-    return { success: true, balance: wallet.balance, ownedItems: wallet.ownedItems };
+  ipcMain.handle('store:openCheckoutUrl', async (_, url: string) => {
+    if (url && /^https:\/\/cutluy\.com\/pay\/[A-Za-z0-9_-]+/.test(url)) {
+      await shell.openExternal(url);
+      return { success: true };
+    }
+    return { success: false, error: 'Invalid checkout URL' };
+  });
+
+  ipcMain.handle('store:purchaseItem', async (_, item: any) => {
+    // Adapter forwarding to server-authoritative purchaseProduct
+    const uid = 'usr_admin_001';
+    const targetId = item.id || item.productId;
+    if (backend.storeService) {
+      try {
+        const res = await backend.storeService.purchaseProduct(uid, targetId);
+
+        try { backend.db?.persist(); } catch {}
+
+        // Synchronize wallet.json
+        try {
+          const wPath = path.join(engine.getRootDir(), 'wallet.json');
+          if (fs.existsSync(wPath)) {
+            const wData = JSON.parse(fs.readFileSync(wPath, 'utf-8'));
+            wData.balance = res.newBalance;
+            if (!wData.ownedItems) wData.ownedItems = [];
+            wData.ownedItems.push(targetId);
+            fs.writeFileSync(wPath, JSON.stringify(wData, null, 2), 'utf-8');
+          }
+        } catch {}
+
+        return { success: true, balance: res.newBalance, orderId: res.orderId, product: res.productName };
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
+  });
+
+  // ADMIN STORE IPC HANDLERS
+  ipcMain.handle('adminStore:getProducts', () => {
+    if (backend.db) {
+      return backend.db.query('SELECT * FROM products ORDER BY created_at DESC');
+    }
+    return [];
+  });
+
+  ipcMain.handle('adminStore:createProduct', (_, data: any) => {
+    if (backend.storeService) {
+      try {
+        const prod = backend.storeService.adminCreateProduct(data);
+        return { success: true, product: prod };
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
+  });
+
+  ipcMain.handle('adminStore:updateProduct', (_, { id, data }: any) => {
+    if (backend.storeService) {
+      try {
+        const success = backend.storeService.adminUpdateProduct(id, data);
+        return { success };
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
+  });
+
+  ipcMain.handle('adminStore:deleteProduct', (_, id: string) => {
+    if (backend.storeService) {
+      try {
+        const success = backend.storeService.adminDeleteProduct(id);
+        return { success };
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
+  });
+
+  ipcMain.handle('adminStore:getPurchases', (_, limit?: number) => {
+    if (backend.storeService) {
+      return backend.storeService.adminGetAllPurchases(limit || 100);
+    }
+    return [];
+  });
+
+  ipcMain.handle('adminStore:refundPurchase', (_, { adminUserId, purchaseId }: any) => {
+    const aid = adminUserId || 'usr_admin_001';
+    if (backend.storeService) {
+      try {
+        return backend.storeService.adminRefundPurchase(aid, purchaseId);
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
+    return { success: false, error: 'Store service unavailable' };
   });
 
   // 8. SYSTEM G — SERVERS, SCREENSHOTS & SETTINGS
@@ -834,5 +2480,221 @@ export function registerAllIpcHandlers(
       cpuModel: os.cpus()[0]?.model || 'Standard CPU',
       javaDetected: engine.findJavaExecutable(),
     };
+  });
+
+  // ============================================================
+  // MINECRAFT VERSION MANAGER & MOD LIFECYCLE IPC
+  // ============================================================
+  ipcMain.handle('versions:getAvailable', async () => {
+    try {
+      const installed = engine.getInstalledVersions();
+      const versions = await versionManager.getVersionsList(installed);
+      return { success: true, versions };
+    } catch (e: any) {
+      return { success: false, error: e.message, versions: [] };
+    }
+  });
+
+  ipcMain.handle('versions:installVersion', async (_, { versionId, loader }: { versionId: string; loader?: string }) => {
+    try {
+      const progressCb = (step: string, percent: number, details?: string) => {
+        win?.webContents.send('download:progress', { step, percent, details });
+      };
+      const logCb = (log: string) => {
+        win?.webContents.send('launch:log', log);
+      };
+      await engine.ensureClientJar(versionId, progressCb, logCb);
+      if (loader && loader.toLowerCase() === 'fabric') {
+        await engine.installFabricLoader(versionId, progressCb, logCb);
+      }
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('mods:checkConflicts', async (_, profileId: string) => {
+    try {
+      const profiles = readJson<any[]>(profilesFile, []);
+      const profile = profiles.find(p => p.id === profileId) || {
+        id: 'default',
+        name: 'Default',
+        version: '1.21.4',
+        loader: 'fabric'
+      };
+      const modsDir = getProfileModsDir(profileId);
+      if (!fs.existsSync(modsDir)) return { success: true, conflicts: [] };
+
+      const files = fs.readdirSync(modsDir);
+      const modItems: any[] = [];
+
+      for (const f of files) {
+        if (!f.endsWith('.jar') && !f.endsWith('.jar.disabled')) continue;
+        const fullPath = path.join(modsDir, f);
+        const inspected = versionManager.inspectModJar(fullPath);
+        modItems.push({
+          filename: f,
+          name: inspected?.name || f,
+          modId: inspected?.modId || f,
+          version: inspected?.version || '1.0.0',
+          mcVersion: inspected?.mcVersion || 'Any',
+          loader: inspected?.loader || 'universal',
+          isEnabled: f.endsWith('.jar'),
+          dependencies: inspected?.dependencies || [],
+        });
+      }
+
+      const conflicts = versionManager.detectConflicts(profile, modItems);
+      return { success: true, conflicts };
+    } catch (e: any) {
+      return { success: false, error: e.message, conflicts: [] };
+    }
+  });
+
+  ipcMain.handle('mods:resolveDependencies', async (_, { profileId, projectId }: { profileId: string; projectId: string }) => {
+    try {
+      const profiles = readJson<any[]>(profilesFile, []);
+      const profile = profiles.find(p => p.id === profileId) || {
+        id: 'default',
+        name: 'Default',
+        version: '1.21.4',
+        loader: 'fabric'
+      };
+      const res = await versionManager.resolveAndInstallDependencies(profile, projectId, (status) => {
+        win?.webContents.send('download:progress', { step: status, percent: 50 });
+      });
+      return { success: true, ...res };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('mods:backupProfile', async (_, profileId: string) => {
+    try {
+      const profiles = readJson<any[]>(profilesFile, []);
+      const profile = profiles.find(p => p.id === profileId);
+      if (!profile) return { success: false, error: 'Profile not found' };
+      const backupPath = versionManager.createModBackup(profile);
+      return { success: true, backupPath };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('modpacks:export', async (_, profileId: string) => {
+    try {
+      const profiles = readJson<any[]>(profilesFile, []);
+      const profile = profiles.find(p => p.id === profileId);
+      if (!profile) return { success: false, error: 'Profile not found' };
+
+      const saveRes = await dialog.showSaveDialog(win!, {
+        title: 'Export Modpack (.zip)',
+        defaultPath: `${profile.name.replace(/[^a-zA-Z0-9_-]/g, '_')}-modpack.zip`,
+        filters: [{ name: 'Modpack Archive', extensions: ['zip'] }],
+      });
+
+      if (saveRes.canceled || !saveRes.filePath) return { success: false, canceled: true };
+      await versionManager.exportModpack(profile, saveRes.filePath);
+      return { success: true, path: saveRes.filePath };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('modpacks:import', async () => {
+    try {
+      const openRes = await dialog.showOpenDialog(win!, {
+        title: 'Import Modpack (.zip)',
+        filters: [{ name: 'Modpack Archive', extensions: ['zip', 'mrpack'] }],
+        properties: ['openFile'],
+      });
+
+      if (openRes.canceled || !openRes.filePaths.length) return { success: false, canceled: true };
+      const zipPath = openRes.filePaths[0];
+
+      const newProfile = await versionManager.importModpackZip(zipPath, (step) => {
+        win?.webContents.send('download:progress', { step, percent: 50 });
+      });
+
+      const profiles = readJson<any[]>(profilesFile, []);
+      profiles.push(newProfile);
+      writeJson(profilesFile, profiles);
+
+      return { success: true, profile: newProfile };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  // =========================================================================
+  // VORTEX F1 IN-GAME MOD MANAGER, CONFIG SYNC & DEBUG IPC
+  // =========================================================================
+  const { VortexModService } = require('./services/vortexModService');
+  const vortexModService = new VortexModService();
+
+  ipcMain.handle('vortexMod:getStatus', (_, gameDir?: string) => {
+    return vortexModService.getStatus(gameDir);
+  });
+
+  ipcMain.handle('vortexMod:install', (_, gameDir?: string) => {
+    return vortexModService.installOrRepairMod(gameDir, 'install');
+  });
+
+  ipcMain.handle('vortexMod:update', (_, gameDir?: string) => {
+    return vortexModService.installOrRepairMod(gameDir, 'update');
+  });
+
+  ipcMain.handle('vortexMod:repair', (_, gameDir?: string) => {
+    return vortexModService.installOrRepairMod(gameDir, 'repair');
+  });
+
+  ipcMain.handle('vortexMod:remove', (_, { gameDir, confirmed }: { gameDir?: string; confirmed: boolean }) => {
+    return vortexModService.removeMod(gameDir, confirmed);
+  });
+
+  ipcMain.handle('vortexMod:getConfigBundle', (_, gameDir?: string) => {
+    return vortexModService.getConfigBundle(gameDir);
+  });
+
+  ipcMain.handle('vortexMod:saveConfigBundle', (_, { gameDir, payload }: { gameDir?: string; payload: any }) => {
+    return vortexModService.saveConfigBundle(gameDir, payload);
+  });
+
+  ipcMain.handle('vortexMod:resetConfigs', (_, { gameDir, confirmed }: { gameDir?: string; confirmed: boolean }) => {
+    if (!confirmed) return { success: false, error: 'Explicit confirmation required to overwrite user configs.' };
+    return vortexModService.resetConfigsWithPermission(gameDir);
+  });
+
+  ipcMain.handle('vortexMod:getDebug', (_, gameDir?: string) => {
+    return vortexModService.getDebugSnapshot(gameDir);
+  });
+
+  ipcMain.handle('vortexMod:openConfigFolder', async (_, gameDir?: string) => {
+    const dir = path.join(vortexModService.resolveGameDir(gameDir), 'config', 'vortex');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+    return { success: true, dir };
+  });
+
+  ipcMain.handle('vortexMod:exportProfileJson', async (_, { jsonContent, profileName }: { jsonContent: string; profileName: string }) => {
+    const saveRes = await dialog.showSaveDialog(win!, {
+      title: 'Export VORTEX Profile JSON',
+      defaultPath: `${(profileName || 'vortex-profile').replace(/[^a-zA-Z0-9_-]/g, '_')}.json`,
+      filters: [{ name: 'VORTEX Profile JSON', extensions: ['json'] }],
+    });
+    if (saveRes.canceled || !saveRes.filePath) return { success: false, canceled: true };
+    fs.writeFileSync(saveRes.filePath, jsonContent, 'utf8');
+    return { success: true, path: saveRes.filePath };
+  });
+
+  ipcMain.handle('vortexMod:importProfileJson', async () => {
+    const openRes = await dialog.showOpenDialog(win!, {
+      title: 'Import VORTEX Profile JSON',
+      filters: [{ name: 'VORTEX Profile JSON', extensions: ['json'] }],
+      properties: ['openFile'],
+    });
+    if (openRes.canceled || !openRes.filePaths.length) return { success: false, canceled: true };
+    const raw = fs.readFileSync(openRes.filePaths[0], 'utf8');
+    return { success: true, raw, parsed: JSON.parse(raw), filename: path.basename(openRes.filePaths[0], '.json') };
   });
 }

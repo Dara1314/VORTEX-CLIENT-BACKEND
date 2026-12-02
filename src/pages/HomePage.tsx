@@ -1,21 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useLauncherStore } from '../store/useLauncherStore';
+import { getAPI } from '../services/api';
+import vortexHeroBanner from '../assets/vortex-hero-banner.jpg';
 import {
   Play,
   RotateCw,
-  Terminal,
-  Server,
-  Users,
-  Newspaper,
-  ChevronRight,
-  Cpu,
-  Layers,
-  Sparkles,
-  ExternalLink,
-  Plus,
-  Trash2,
   CheckCircle2,
+  Gamepad2,
+  Settings,
+  Server,
+  Copy,
 } from 'lucide-react';
+
+const POPULAR_SERVERS: Array<{ name: string; ip: string; color: string; badge: string; icon?: string }> = [
+  { name: 'MAZER CLUB', ip: 'mazerclub.net', color: 'from-rose-600 to-red-800', badge: 'MC', icon: './assets/mazerclub.jpg' },
+  { name: 'DonutSMP', ip: 'donutsmp.net', color: 'from-sky-500 to-blue-700', badge: 'D', icon: './assets/donutsmp.png' },
+  { name: 'Minemen Club', ip: 'na.minemen.club', color: 'from-pink-600 to-purple-700', badge: 'M' },
+  { name: 'Hoplite', ip: 'hoplite.gg', color: 'from-rose-600 to-red-800', badge: 'HP' },
+  { name: 'DonutSMP', ip: 'donutsmp.net', color: 'from-sky-500 to-blue-700', badge: 'D' },
+  { name: 'CubeCraft', ip: 'play.cubecraft.net', color: 'from-cyan-500 to-blue-600', badge: 'C' },
+];
 
 export const HomePage: React.FC = () => {
   const {
@@ -26,335 +30,184 @@ export const HomePage: React.FC = () => {
     isLaunching,
     launchProgress,
     gameRunning,
-    setShowLogsDrawer,
-    showLogsDrawer,
-    servers,
-    setPatchNotesModalOpen,
-    setActiveTab,
-    settings,
+    copyServerIp,
     addToast,
   } = useLauncherStore();
 
-  const [friends, setFriends] = useState([
-    { name: 'Notch_Fan', status: 'In Hypixel Bedwars', isOnline: true },
-    { name: 'KravanDev', status: 'Playing Vortex 1.21.4', isOnline: true },
-    { name: 'ShadowGamer', status: 'Offline (2h ago)', isOnline: false },
+  const [availableVersions, setAvailableVersions] = useState<string[]>([
+    '1.21.4', '1.21.3', '1.21.2', '1.21.1', '1.21',
+    '1.20.6', '1.20.4', '1.20.2', '1.20.1',
+    '1.19.4', '1.19.2', '1.18.2', '1.17.1', '1.16.5', '1.12.2', '1.8.9',
   ]);
-  const [newFriendName, setNewFriendName] = useState('');
-  const [showAddFriend, setShowAddFriend] = useState(false);
 
-  const handleAddFriend = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newFriendName.trim()) return;
-    setFriends([...friends, { name: newFriendName.trim(), status: 'Online in Main Menu', isOnline: true }]);
-    setNewFriendName('');
-    setShowAddFriend(false);
-    addToast('success', 'Friend Added', `Added ${newFriendName} to your friends list.`);
+  useEffect(() => {
+    getAPI().versions?.getAvailable?.().then((res: any) => {
+      const list = Array.isArray(res) ? res : (res?.versions || []);
+      const releases = list
+        .filter((v: any) => !v?.type || v.type === 'release')
+        .map((v: any) => (typeof v === 'string' ? v : v.id))
+        .filter(Boolean);
+      if (releases.length > 0) setAvailableVersions(releases);
+    }).catch(() => {});
+  }, []);
+
+  const handleVersionChange = (version: string) => {
+    const match = profiles.find((p) => p.version === version) || selectedProfile;
+    if (match) {
+      setSelectedProfile({ ...match, version });
+      addToast('info', 'Game Version', `Selected Minecraft ${version}`);
+    }
   };
 
-  const removeFriend = (name: string) => {
-    setFriends(friends.filter(f => f.name !== name));
-    addToast('info', 'Friend Removed', `Removed ${name} from friends list.`);
+  const handleLoaderChange = (loader: string) => {
+    if (selectedProfile) {
+      setSelectedProfile({ ...selectedProfile, loader: loader as any });
+      addToast('info', 'Mod Loader', `Selected ${loader.toUpperCase()}`);
+    }
   };
 
   return (
-    <div className="flex-1 p-6 overflow-y-auto flex flex-col gap-6 select-none animate-fade-in">
-      {/* Hero Banner ("VORTEX CLIENT 1.21.4") */}
-      <section className="relative rounded-3xl border border-purple-500/30 overflow-hidden p-8 flex flex-col justify-between min-h-[290px] shadow-2xl bg-gradient-to-r from-[#110e20] via-[#161226] to-[#0c0a17]"
-        style={{
-          backgroundImage: 'radial-gradient(circle at 80% 30%, rgba(168,85,247,0.22) 0%, transparent 60%)',
-        }}
-      >
-        <div className="flex items-start justify-between">
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-widest bg-gradient-to-r from-purple-500 to-pink-500 text-white px-3 py-1 rounded-full shadow-glow-purple">
-                Next-Gen Experience
-              </span>
-              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                Vortex Engine Ready
-              </span>
-            </div>
+    <div className="flex-1 bg-[#09080f] overflow-y-auto flex flex-col select-none animate-fade-in">
+      {/* HERO SECTION */}
+      <section className="relative w-full min-h-[430px] flex flex-col justify-between overflow-hidden border-b border-purple-500/20">
+        <img
+          src={vortexHeroBanner}
+          alt="VORTEX CLIENT Hero"
+          className="pointer-events-none absolute inset-0 w-full h-full object-cover object-top"
+        />
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/25 via-transparent to-[#09080f]" />
 
-            <h1 className="text-3xl font-black text-white tracking-wide mt-1">
-              VORTEX CLIENT <span className="text-pink-400 font-mono text-2xl">1.21.4</span>
-            </h1>
-            <p className="text-xs text-purple-200/70 max-w-lg leading-relaxed">
-              Equipped with Fabric optimization, multiplayer cape injection, custom HUD editor, and ultra-low latency server routing.
-            </p>
+        {/* Top Status Row */}
+        <div className="relative z-10 flex items-center justify-between px-5 pt-4">
+          <div className="flex items-center gap-1.5 bg-black/55 backdrop-blur-md border border-emerald-500/40 px-3 py-1 rounded-full">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="text-[11px] font-bold text-emerald-300">Online</span>
           </div>
-
-          {/* Quick Config Badges */}
-          <div className="flex items-center gap-2">
-            {/* Version & Loader Selector */}
-            <select
-              value={selectedProfile?.id || ''}
-              onChange={(e) => {
-                const found = profiles.find(p => p.id === e.target.value);
-                if (found) setSelectedProfile(found);
-              }}
-              className="bg-[#18152b] border border-purple-500/30 text-white font-bold text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-pink-500 cursor-pointer shadow-sm"
-            >
-              {profiles.map(p => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.loader.toUpperCase()})
-                </option>
-              ))}
-            </select>
-
-            {/* RAM Pill */}
-            <button
-              onClick={() => setActiveTab('settings')}
-              className="flex items-center gap-1.5 bg-[#18152b] hover:bg-purple-900/30 border border-purple-500/30 text-purple-300 hover:text-white px-3 py-2 rounded-xl text-xs font-bold transition-all shadow-sm"
-              title="Click to change RAM in Settings"
-            >
-              <Cpu className="w-3.5 h-3.5 text-pink-400" />
-              <span>{selectedProfile?.ram || settings?.ram || 4} GB RAM</span>
-            </button>
-          </div>
+          <span className="text-[11px] font-bold italic text-purple-200/90 drop-shadow">
+            Better Experience!
+          </span>
         </div>
 
-        {/* Lower Banner Actions & Launch Button */}
-        <div className="mt-8 pt-4 border-t border-purple-500/20 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setShowLogsDrawer(!showLogsDrawer)}
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold transition-all ${
-                showLogsDrawer
-                  ? 'bg-purple-600 text-white border-purple-400 shadow-glow-purple'
-                  : 'bg-[#18152b] text-purple-300 border-purple-500/30 hover:text-white hover:bg-purple-900/30'
-              }`}
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              <span>{showLogsDrawer ? 'Hide Game Logs' : 'Game Logs'}</span>
-            </button>
-          </div>
+        {/* Bottom Floating Control Dock */}
+        <div className="relative z-10 flex flex-col items-center justify-end pb-7 px-4 mt-auto">
+          <div className="flex flex-wrap items-center justify-center gap-3 bg-[#150c24]/85 backdrop-blur-xl border border-purple-500/40 rounded-2xl p-2.5 shadow-[0_0_40px_rgba(168,85,247,0.35)]">
+            {/* GAME VERSION */}
+            <div className="flex items-center gap-2.5 bg-[#0e0918]/90 border border-purple-500/30 rounded-xl px-3.5 py-2">
+              <div className="w-7 h-7 rounded-lg bg-purple-600/30 border border-purple-400/40 flex items-center justify-center text-purple-300">
+                <Gamepad2 className="w-4 h-4" />
+              </div>
+              <div className="flex flex-col">
+                <span className="text-[9px] font-black uppercase tracking-wider text-purple-300/70">
+                  GAME VERSION
+                </span>
+                <select
+                  value={selectedProfile?.version || '1.21.4'}
+                  onChange={(e) => handleVersionChange(e.target.value)}
+                  className="bg-transparent text-xs font-extrabold text-white focus:outline-none cursor-pointer pr-2"
+                >
+                  {availableVersions.map((ver) => (
+                    <option key={ver} value={ver} className="bg-[#12101c]">
+                      Minecraft {ver}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
-          {/* Real Big Launch Game Button */}
-          <div className="flex flex-col items-end gap-1.5">
+            {/* MOD LOADER */}
+            <div className="flex items-center gap-2.5 bg-[#0e0918]/90 border border-purple-500/30 rounded-xl px-3.5 py-2">
+              <div className="w-7 h-7 rounded-lg bg-purple-600/30 border border-purple-400/40 flex items-center justify-center text-purple-300">
+                <Settings className="w-4 h-4" />
+              </div>
+              <div className="flex flex-col">
+                <span className="text-[9px] font-black uppercase tracking-wider text-purple-300/70">
+                  MOD LOADER
+                </span>
+                <select
+                  value={selectedProfile?.loader || 'fabric'}
+                  onChange={(e) => handleLoaderChange(e.target.value)}
+                  className="bg-transparent text-xs font-extrabold text-white focus:outline-none cursor-pointer pr-2"
+                >
+                  <option value="fabric" className="bg-[#12101c]">Fabric 0.20.1</option>
+                  <option value="vanilla" className="bg-[#12101c]">Vanilla</option>
+                  <option value="forge" className="bg-[#12101c]">Forge</option>
+                </select>
+              </div>
+            </div>
+
+            {/* BIG PLAY BUTTON */}
             <button
               onClick={() => launchGame()}
               disabled={isLaunching || gameRunning}
-              className={`flex items-center gap-3 px-8 py-3.5 rounded-2xl font-black text-sm tracking-wider uppercase transition-all duration-300 shadow-2xl ${
+              className={`flex items-center justify-center gap-2.5 px-10 py-3 rounded-xl font-black text-base uppercase tracking-widest transition-all duration-200 ${
                 isLaunching
-                  ? 'bg-amber-500 text-black shadow-lg cursor-wait'
+                  ? 'bg-amber-500 text-black cursor-wait'
                   : gameRunning
-                  ? 'bg-emerald-600/80 text-white shadow-glow-green cursor-default'
-                  : 'bg-emerald-500 hover:bg-emerald-400 text-black shadow-glow-green hover:scale-[1.02] active:scale-[0.98]'
+                  ? 'bg-emerald-500 text-black cursor-default shadow-[0_0_25px_rgba(34,197,94,0.5)]'
+                  : 'bg-gradient-to-r from-fuchsia-500 via-pink-500 to-purple-600 hover:from-fuchsia-400 hover:to-purple-500 text-white shadow-[0_0_28px_rgba(236,72,153,0.65)] hover:scale-[1.03] active:scale-[0.98]'
               }`}
             >
               {isLaunching ? (
                 <>
-                  <RotateCw className="w-5 h-5 animate-spin text-black" />
-                  <span>{launchProgress?.step || 'LAUNCHING...'}</span>
+                  <RotateCw className="w-5 h-5 animate-spin" />
+                  <span className="text-xs">{launchProgress?.step || 'LAUNCHING...'}</span>
                 </>
               ) : gameRunning ? (
                 <>
-                  <CheckCircle2 className="w-5 h-5 text-white" />
-                  <span>GAME RUNNING</span>
+                  <CheckCircle2 className="w-5 h-5" />
+                  <span>RUNNING</span>
                 </>
               ) : (
                 <>
                   <Play className="w-5 h-5 fill-current" />
-                  <span>LAUNCH GAME</span>
+                  <span>PLAY</span>
                 </>
               )}
             </button>
-
-            {isLaunching && (
-              <div className="w-48 bg-purple-950/80 rounded-full h-1.5 overflow-hidden border border-purple-500/30">
-                <div
-                  className="bg-emerald-400 h-full transition-all duration-300"
-                  style={{ width: `${launchProgress?.percent || 15}%` }}
-                ></div>
-              </div>
-            )}
           </div>
         </div>
       </section>
 
-      {/* Lower Dashboard Grid (3 Columns) */}
-      <div className="grid grid-cols-12 gap-6 items-start">
-        {/* Column 1: Latest Updates & News (4 cols) */}
-        <section className="col-span-4 bg-[#12101C]/85 border border-purple-500/25 rounded-2xl p-5 backdrop-blur-md shadow-2xl flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-4 border-b border-purple-500/20 pb-2">
-              <div className="flex items-center gap-2">
-                <Newspaper className="w-4 h-4 text-pink-400" />
-                <h3 className="text-xs font-black tracking-wider text-white uppercase">LATEST UPDATES & NEWS</h3>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-3">
-              <div
-                onClick={() => setPatchNotesModalOpen(true)}
-                className="p-3 rounded-xl bg-purple-950/30 hover:bg-purple-900/40 border border-purple-500/20 hover:border-pink-500/50 cursor-pointer transition-all group"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-pink-400 font-bold font-mono">PATCH 1.21.4</span>
-                  <span className="text-[10px] text-slate-400">Nov 29, 2026</span>
-                </div>
-                <h4 className="font-extrabold text-xs text-white mt-1 group-hover:text-pink-300 transition-colors">
-                  Multiplayer Capes & Performance Overhaul
-                </h4>
-                <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
-                  Real-time cape rendering across all multiplayer servers with zero FPS drops.
-                </p>
-              </div>
-
-              <div
-                onClick={() => setPatchNotesModalOpen(true)}
-                className="p-3 rounded-xl bg-[#171426]/60 hover:bg-purple-900/30 border border-purple-500/15 cursor-pointer transition-all group"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-purple-400 font-bold font-mono">NEW COSMETICS</span>
-                  <span className="text-[10px] text-slate-400">Nov 25, 2026</span>
-                </div>
-                <h4 className="font-extrabold text-xs text-white mt-1 group-hover:text-pink-300 transition-colors">
-                  Nebula Wings & Chroma Skins Added
-                </h4>
-                <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
-                  Check out the featured items in the Store with 25% off during the winter kickoff.
-                </p>
-              </div>
-            </div>
+      {/* POPULAR SERVERS SECTION */}
+      <section className="p-5 flex flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-xs font-black uppercase tracking-wider text-slate-200">
+            <Server className="w-3.5 h-3.5 text-purple-400" />
+            <span>POPULAR SERVERS</span>
           </div>
+          <span className="text-[11px] text-slate-400 font-semibold">Click to Copy IP</span>
+        </div>
 
-          <button
-            onClick={() => setPatchNotesModalOpen(true)}
-            className="w-full mt-4 py-2 bg-purple-950/50 hover:bg-purple-900/40 border border-purple-500/30 rounded-xl text-xs font-bold text-purple-300 hover:text-white transition-all flex items-center justify-center gap-1.5"
-          >
-            <span>View Full Patch Notes</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </section>
-
-        {/* Column 2: Quick Join Servers (4 cols) */}
-        <section className="col-span-4 bg-[#12101C]/85 border border-purple-500/25 rounded-2xl p-5 backdrop-blur-md shadow-2xl flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-4 border-b border-purple-500/20 pb-2">
-              <div className="flex items-center gap-2">
-                <Server className="w-4 h-4 text-emerald-400" />
-                <h3 className="text-xs font-black tracking-wider text-white uppercase">QUICK JOIN SERVERS</h3>
-              </div>
-              <button
-                onClick={() => setActiveTab('servers')}
-                className="text-[10px] text-purple-400 hover:text-pink-300 font-bold"
-              >
-                View All
-              </button>
-            </div>
-
-            <div className="flex flex-col gap-2.5">
-              {servers.slice(0, 3).map((srv) => (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {POPULAR_SERVERS.map((srv) => (
+            <div
+              key={srv.ip}
+              onClick={() => copyServerIp(srv.ip)}
+              className="flex items-center justify-between p-3 rounded-xl bg-[#110f1b] hover:bg-[#191529] border border-purple-500/20 hover:border-purple-400/60 cursor-pointer transition-all group"
+            >
+              <div className="flex items-center gap-3 min-w-0">
                 <div
-                  key={srv.id}
-                  className="flex items-center justify-between p-2.5 rounded-xl bg-[#171426]/70 border border-purple-500/15 hover:border-purple-500/40 transition-all"
+                  className={`w-9 h-9 rounded-lg bg-gradient-to-br ${srv.color} flex items-center justify-center text-white font-black text-xs shadow-md flex-shrink-0 overflow-hidden`}
                 >
-                  <div className="flex flex-col">
-                    <span className="font-bold text-xs text-white">{srv.name}</span>
-                    <span className="text-[10px] font-mono text-purple-300/70">{srv.ip}</span>
-                    <span className="text-[10px] text-emerald-400 font-mono mt-0.5">
-                      {srv.players ? `${srv.players.online.toLocaleString()} online` : 'Online'} • {srv.latency || 28}ms
-                    </span>
-                  </div>
-
-                  <button
-                    onClick={() => launchGame({ ip: srv.ip, port: srv.port })}
-                    disabled={isLaunching || gameRunning}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-[10px] uppercase tracking-wider transition-all shadow-glow-green disabled:opacity-50"
-                  >
-                    JOIN
-                  </button>
+                  {srv.icon ? (
+                    <img src={srv.icon} alt={srv.name} className="w-full h-full object-cover" />
+                  ) : (
+                    srv.badge
+                  )}
                 </div>
-              ))}
-            </div>
-          </div>
-
-          <button
-            onClick={() => setActiveTab('servers')}
-            className="w-full mt-4 py-2 bg-purple-950/50 hover:bg-purple-900/40 border border-purple-500/30 rounded-xl text-xs font-bold text-purple-300 hover:text-white transition-all flex items-center justify-center gap-1.5"
-          >
-            <span>Manage Servers</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </section>
-
-        {/* Column 3: Friends Online (4 cols) */}
-        <section className="col-span-4 bg-[#12101C]/85 border border-purple-500/25 rounded-2xl p-5 backdrop-blur-md shadow-2xl flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-4 border-b border-purple-500/20 pb-2">
-              <div className="flex items-center gap-2">
-                <Users className="w-4 h-4 text-purple-400" />
-                <h3 className="text-xs font-black tracking-wider text-white uppercase">FRIENDS ONLINE</h3>
+                <div className="flex flex-col min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-extrabold text-white truncate">{srv.name}</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-400 truncate">{srv.ip}</span>
+                </div>
               </div>
-              <button
-                onClick={() => setShowAddFriend(!showAddFriend)}
-                className="text-[10px] text-pink-400 hover:text-pink-300 font-bold flex items-center gap-1"
-              >
-                <Plus className="w-3 h-3" />
-                <span>Add</span>
-              </button>
+              <Copy className="w-3.5 h-3.5 text-slate-500 group-hover:text-purple-300 transition-colors flex-shrink-0" />
             </div>
-
-            {showAddFriend && (
-              <form onSubmit={handleAddFriend} className="mb-3 p-2 rounded-xl bg-purple-950/40 border border-purple-500/30 flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Player username..."
-                  value={newFriendName}
-                  onChange={(e) => setNewFriendName(e.target.value)}
-                  className="flex-1 bg-[#0B0B10] border border-purple-500/30 rounded-lg px-2 py-1 text-xs text-white focus:outline-none"
-                  autoFocus
-                />
-                <button type="submit" className="bg-purple-600 text-white font-bold text-[10px] px-2.5 py-1 rounded-lg">
-                  Add
-                </button>
-              </form>
-            )}
-
-            <div className="flex flex-col gap-2">
-              {friends.map((f) => (
-                <div
-                  key={f.name}
-                  className="flex items-center justify-between p-2 rounded-xl bg-[#171426]/50 border border-purple-500/10 hover:border-purple-500/30 transition-all group"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <img
-                      src={`https://mc-heads.net/avatar/${f.name}`}
-                      alt={f.name}
-                      className="w-7 h-7 rounded-md border border-purple-500/30 bg-black/40"
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).src = 'https://mc-heads.net/avatar/MHF_Steve';
-                      }}
-                    />
-                    <div className="flex flex-col">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-bold text-xs text-white">{f.name}</span>
-                        <span className={`w-1.5 h-1.5 rounded-full ${f.isOnline ? 'bg-emerald-400' : 'bg-slate-600'}`}></span>
-                      </div>
-                      <span className="text-[10px] text-slate-400">{f.status}</span>
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={() => removeFriend(f.name)}
-                    className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 p-1 transition-opacity"
-                    title="Remove friend"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-purple-500/20 text-center text-[10px] text-purple-400/70 font-mono">
-            {friends.filter(f => f.isOnline).length} of {friends.length} Friends Active
-          </div>
-        </section>
-      </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 };

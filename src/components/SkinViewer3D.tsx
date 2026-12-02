@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { SkinViewer, WalkingAnimation, IdleAnimation } from 'skinview3d';
-import { RotateCw, Play, Pause, ZoomIn, ZoomOut } from 'lucide-react';
+import { RotateCw, Play, Pause, ZoomIn, ZoomOut, Shield, Feather } from 'lucide-react';
 
 interface SkinViewerProps {
   skinUrl: string;
@@ -9,6 +9,12 @@ interface SkinViewerProps {
   height?: number;
   showBackDefault?: boolean;
 }
+
+const normalizeCapeUrl = (url?: string): string | undefined => {
+  if (!url) return undefined;
+  if (url.startsWith('/capes/')) return '.' + url;
+  return url;
+};
 
 export const SkinViewer3D: React.FC<SkinViewerProps> = ({
   skinUrl,
@@ -21,6 +27,7 @@ export const SkinViewer3D: React.FC<SkinViewerProps> = ({
   const viewerRef = useRef<SkinViewer | null>(null);
   const [isWalking, setIsWalking] = useState(true);
   const [isBackView, setIsBackView] = useState(showBackDefault);
+  const [equipment, setEquipment] = useState<'cape' | 'elytra'>('cape');
 
   useEffect(() => {
     if (!canvasRef.current) return;
@@ -39,18 +46,19 @@ export const SkinViewer3D: React.FC<SkinViewerProps> = ({
       viewer.animation = new WalkingAnimation();
       viewer.animation.speed = 0.8;
 
-      // Rotate to show back if requested (so cape is prominent like screenshot)
+      // Rotate to show back if requested
       if (showBackDefault) {
         viewer.playerObject.rotation.y = Math.PI;
       }
 
-      // Load cape if provided
-      if (capeUrl) {
-        viewer.loadCape(capeUrl).catch(() => {});
+      const resolved = normalizeCapeUrl(capeUrl);
+      if (resolved) {
+        viewer.loadCape(resolved, { backEquipment: equipment }).catch(() => {});
       }
 
       return () => {
         viewer.dispose();
+        viewerRef.current = null;
       };
     } catch (e) {
       console.error('Failed to initialize 3D skin viewer:', e);
@@ -64,12 +72,20 @@ export const SkinViewer3D: React.FC<SkinViewerProps> = ({
     }
   }, [skinUrl]);
 
-  // Update cape if prop changes
+  // Update cape or back equipment if prop changes
   useEffect(() => {
-    if (viewerRef.current && capeUrl) {
-      viewerRef.current.loadCape(capeUrl).catch(() => {});
+    if (!viewerRef.current) return;
+    const resolved = normalizeCapeUrl(capeUrl);
+    if (resolved) {
+      viewerRef.current.loadCape(resolved, { backEquipment: equipment }).catch(() => {});
+    } else {
+      try {
+        viewerRef.current.resetCape();
+      } catch {
+        try { viewerRef.current.loadCape(null); } catch {}
+      }
     }
-  }, [capeUrl]);
+  }, [capeUrl, equipment]);
 
   const toggleRotate = () => {
     if (!viewerRef.current) return;
@@ -91,6 +107,10 @@ export const SkinViewer3D: React.FC<SkinViewerProps> = ({
     }
   };
 
+  const toggleEquipment = () => {
+    setEquipment((prev) => (prev === 'cape' ? 'elytra' : 'cape'));
+  };
+
   const handleZoom = (delta: number) => {
     if (!viewerRef.current) return;
     viewerRef.current.zoom = Math.max(0.5, Math.min(2.5, viewerRef.current.zoom + delta));
@@ -110,11 +130,11 @@ export const SkinViewer3D: React.FC<SkinViewerProps> = ({
         <div className="absolute inset-0 pointer-events-none rounded-2xl bg-radial-purple opacity-30"></div>
 
         {/* Floating Controls Overlay */}
-        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-[#0B0B10]/85 border border-purple-500/30 px-2 py-1 rounded-full backdrop-blur-md opacity-80 group-hover:opacity-100 transition-opacity">
+        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1 bg-[#0B0B10]/85 border border-purple-500/30 px-2 py-1 rounded-full backdrop-blur-md opacity-85 group-hover:opacity-100 transition-opacity">
           <button
             onClick={toggleRotate}
             className="p-1 hover:bg-white/10 rounded-full text-purple-300 hover:text-white transition-colors"
-            title="Flip Front / Back"
+            title={isBackView ? 'Show Front' : 'Show Back'}
           >
             <RotateCw className="w-3.5 h-3.5" />
           </button>
@@ -124,6 +144,13 @@ export const SkinViewer3D: React.FC<SkinViewerProps> = ({
             title={isWalking ? 'Switch to Idle' : 'Switch to Walking'}
           >
             {isWalking ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            onClick={toggleEquipment}
+            className={`p-1 hover:bg-white/10 rounded-full transition-colors ${equipment === 'elytra' ? 'text-pink-400' : 'text-purple-300 hover:text-white'}`}
+            title={equipment === 'cape' ? 'Preview as Elytra' : 'Preview as Cape'}
+          >
+            {equipment === 'cape' ? <Feather className="w-3.5 h-3.5" /> : <Shield className="w-3.5 h-3.5" />}
           </button>
           <div className="w-px h-3 bg-purple-500/30"></div>
           <button
