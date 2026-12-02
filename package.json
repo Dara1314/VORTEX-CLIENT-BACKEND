@@ -93,7 +93,7 @@
         { "target": "zip", "arch": ["x64", "arm64"] }
       ],
       "category": "public.app-category.games",
-      "icon": "public/logo.png"
+      "icon": "public/logo512.png"
     },
     "nsis": {
       "oneClick": false,

@@ -22,6 +22,8 @@ jobs:
         run: npm run build
 
       - name: Package MacBook DMG & ZIP
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --mac --config.directories.output=release-mac
 
       - name: Upload MacBook Launcher
