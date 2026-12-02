@@ -1,0 +1,72 @@
+[
+  {
+    "id": "cape_vortex_founder",
+    "name": "VORTEX Founder Cape",
+    "category": "Vortex",
+    "rarity": "Mythic",
+    "price": 100000,
+    "featured": 1,
+    "description": "The prestigious official VORTEX CLIENT Founder Cape with cosmic spiral galaxy energy and cyber neon borders.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795892900092_e76821cb.jpg"
+  },
+  {
+    "id": "cape_vortex_portal",
+    "name": "Vortex Nebula Portal",
+    "category": "Vortex",
+    "rarity": "Legendary",
+    "price": 50000,
+    "featured": 1,
+    "description": "An infinite hyper-dimensional swirling rift through the neon cosmos, pulsing with deep ultraviolet radiance.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795892861374_f58ba7dd.jpg"
+  },
+  {
+    "id": "cape_jing_hoy",
+    "name": "Jing Hoy Golden Dragon",
+    "category": "Gaming",
+    "rarity": "Legendary",
+    "price": 75000,
+    "featured": 1,
+    "description": "Ancient emerald and gold imperial dragon wrapped in celestial clouds, embodying mythic eastern prestige.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795892962037_07088167.jpg"
+  },
+  {
+    "id": "cape_kira_katana",
+    "name": "Kira Blood Katana",
+    "category": "Premium",
+    "rarity": "Legendary",
+    "price": 60000,
+    "featured": 0,
+    "description": "Crimson blood moon with obsidian raven wings piercing a master katana. For fearsome PvP champions.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795893011250_3fdf0c8d.jpg"
+  },
+  {
+    "id": "cape_luffy_pirate",
+    "name": "Luffy Straw Hat Emperor",
+    "category": "Gaming",
+    "rarity": "Epic",
+    "price": 45000,
+    "featured": 0,
+    "description": "Legendary straw hat pirate warrior ready to conquer the grand seas. Unleash fearless boundless ambition.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795893100549_eb1a6594.jpg"
+  },
+  {
+    "id": "cape_nmc_cyber",
+    "name": "NMC Cyber Neon City",
+    "category": "Limited",
+    "rarity": "Epic",
+    "price": 40000,
+    "featured": 0,
+    "description": "High-voltage hexagonal neon skyscraper silhouette from New Minecraft City under electric starlight.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795893156296_e25ad691.jpg"
+  },
+  {
+    "id": "cape_mazer_smp",
+    "name": "Mazer SMP Labyrinth",
+    "category": "Event",
+    "rarity": "Rare",
+    "price": 35000,
+    "featured": 0,
+    "description": "Galactic labyrinth core pulsing with interdimensional cyan starlight. Exclusive official SMP event insignia.",
+    "src": "C:/Users/rosv2/.gemini/antigravity/brain/cf48eba6-35fa-46d0-9612-7ee148936bb3/.user_uploaded/media_1795893212397_7a66e673.jpg"
+  }
+]

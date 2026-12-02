@@ -1,0 +1,24 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.vortex.client.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "KeyboardHandlerMixin",
+    "MouseHandlerMixin",
+    "GameRendererMixin",
+    "GuiMixin",
+    "BossHealthOverlayMixin",
+    "ItemInHandRendererMixin",
+    "LevelRendererMixin",
+    "TitleScreenMixin",
+    "AbstractClientPlayerMixin",
+    "PlayerMixin",
+    "LivingEntityRendererMixin",
+    "PlayerRendererMixin",
+    "EntityRendererMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
