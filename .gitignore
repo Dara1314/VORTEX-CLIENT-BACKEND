@@ -16,3 +16,4 @@ minecraft/
 vortex-f1-mod/.gradle/
 vortex-f1-mod/build/
 node_modules
+.env
