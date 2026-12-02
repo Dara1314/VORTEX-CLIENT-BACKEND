@@ -776,3 +776,32 @@ function createPaymentServer(db, logger, paymentService, authService, capeServic
 
     return app;
 }
+
+if (require.main === module) {
+    const path = require('path');
+    const os = require('os');
+    const { initDatabase } = require('./database/db');
+    const { LogService } = require('./services/logService');
+    const { AuthService } = require('./services/authService');
+    const { CapeService } = require('./services/capeService');
+    const { StoreService } = require('./services/storeService');
+    const { CutLuyPaymentService } = require('./services/cutluyPaymentService');
+
+    const dataDir = process.env.VORTEX_DATA_DIR || path.join(os.homedir(), '.vortex-client');
+    const db = initDatabase(dataDir);
+    const logger = new LogService(dataDir);
+    const authService = new AuthService(db, logger);
+    const capeService = new CapeService(db, logger);
+    const storeService = new StoreService(db, logger);
+    const paymentService = new CutLuyPaymentService(db, logger);
+
+    const app = createPaymentServer(db, logger, paymentService, authService, capeService, storeService);
+    app.get('/', (_req, res) => {
+        res.json({ ok: true, service: 'VORTEX CLIENT API', version: '1.0.0' });
+    });
+
+    const port = Number(process.env.PORT || 4000);
+    app.listen(port, '0.0.0.0', () => {
+        console.log(`[Backend] VORTEX REST API listening on http://0.0.0.0:${port}`);
+    });
+}
