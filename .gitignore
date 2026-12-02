@@ -1,0 +1,17 @@
+node_modules
+
+# Build, release, logs, and temporary screenshots
+backup/
+build/
+dist/
+dist-electron/
+release/
+release-dist/
+logs/
+*.log
+hs_err_pid*.log
+/*.png
+minecraft/
+.gradle/
+vortex-f1-mod/.gradle/
+vortex-f1-mod/build/

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "vortex_f1",
+  "version": "${version}",
+  "name": "VORTEX F1 Mod Menu",
+  "description": "Complete in-game F1 HUD & PvP Mod Menu integrated with VORTEX Launcher for Minecraft 1.21.4.",
+  "authors": [
+    "VORTEX CLIENT Team"
+  ],
+  "contact": {
+    "homepage": "https://vortexclient.net"
+  },
+  "license": "MIT",
+  "icon": "assets/vortex/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.vortex.client.VortexClient"
+    ]
+  },
+  "mixins": [
+    "vortex_f1.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
