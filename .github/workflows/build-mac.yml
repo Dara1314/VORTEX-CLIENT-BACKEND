@@ -1,0 +1,33 @@
+name: Build VORTEX CLIENT for MacBook
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build frontend & electron
+        run: npm run build
+
+      - name: Package MacBook DMG & ZIP
+        run: npx electron-builder --mac --config.directories.output=release-mac
+
+      - name: Upload MacBook Launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: VORTEX-CLIENT-MacBook
+          path: |
+            release-mac/*.dmg
+            release-mac/*.zip
