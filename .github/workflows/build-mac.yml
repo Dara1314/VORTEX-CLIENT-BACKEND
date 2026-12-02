@@ -21,10 +21,10 @@ jobs:
       - name: Build frontend & electron
         run: npm run build
 
-      - name: Package MacBook DMG & ZIP
+      - name: Package MacBook ZIP
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: npx electron-builder --mac --config.directories.output=release-mac
+        run: npx electron-builder --mac zip --config.directories.output=release-mac
 
       - name: Upload MacBook Launcher
         uses: actions/upload-artifact@v4
